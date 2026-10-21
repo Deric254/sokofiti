@@ -1,2 +1,138 @@
-# sokofiti
-A,Marketplace for everyone
+# SokoFiti
+
+A DericBi product — a camera-verified local marketplace that turns every action into a signed, consented, geolocated demand signal.
+
+**Phase 1 · Weeks 1–5 of 16 (this repo):** the event log, its front door, the materializer that derives state from it, the public API for phone-OTP authentication, users, consent and sellers, the live-camera capture gate (nonce, EXIF/GPS/hash verification, device attestation, image storage) with its Flutter client module, the verification pipeline (screen-recapture forensics, object consistency, and LLM enrichment through a multi-provider failover chain, free providers first, paid as fallback), and listings (create from a verified photo, edit, publish, sell, renew, expire, delete; seller/buyer price views; stripped public images). Everything else in the v6.0 spec builds on this.
+
+```
+ mobile/web ─▶ api (Go) ──signs & POSTs──┐        reads derived state ◀── CockroachDB
+               auth · users · sellers     ▼        sessions/OTP/limits ◀─ Redis
+ signed event ─▶ ingest (Go) ─▶ Redpanda "events" ─▶ materializer (Go) ─▶ CockroachDB
+   ed25519        validate +        keyed by           idempotent, replay-safe     users · sellers · listings
+                  verify · 202      subject.id         bad payloads → events.dlq   + internal read API
+```
+
+## Run it in 10 minutes
+
+Prerequisites: Docker 24+ with Compose v2, Go 1.22+, `openssl`, `uuidgen`.
+
+```bash
+make init      # generates ed25519 signing keys + API token into .env (once)
+make up        # builds and starts everything; waits until all services are healthy
+make demo      # posts a signed user.created event, then reads the derived user back
+make test-models # model-runner + Go<->ONNX live tests (pip install -r tools/modelrunner/requirements-dev.txt)
+make signup    # signs up through the public API; the OTP appears in `docker compose logs api`
+```
+
+Or by hand:
+
+```bash
+set -a; . ./.env; set +a
+ID=$(uuidgen | tr A-Z a-z)
+EV=$(cd backend && go run ./cmd/sokotool sign user.created "$ID" '{"phone":"+254791360805","display_name":"Deric"}')
+curl -XPOST localhost:8080/v1/events -H 'Content-Type: application/json' -d "$EV"      # 202 {"id":"…"}
+curl localhost:8081/v1/state/users/$ID -H "Authorization: Bearer $INTERNAL_API_TOKEN"   # derived row
+```
+
+| Service | URL | Purpose |
+|---|---|---|
+| **api** | `localhost:8082` | public API — see [docs/API.md](docs/API.md) |
+| MinIO (capture images) | `localhost:9000` / console `9001` | bucket `sokofiti-captures`, created by `minio-init` |
+| scheduler (health) · verifier (health) · model runner | `8084` · `8083` · `8090` | Weeks 4-5 services |
+| ingest | `localhost:8080` | `POST /v1/events`, `/healthz`, `/readyz` |
+| materializer | `localhost:8081` | `GET /v1/state/{users,sellers,listings}/{id}` (bearer token), health |
+| CockroachDB UI | `localhost:8088` | inspect derived state |
+| Redpanda | `localhost:19092` | Kafka API for host tools |
+| ClickHouse · Meilisearch · Redis · MinIO | 8123 · 7700 · 6379 · 9000/9001 | provisioned for later weeks; nothing writes to them yet |
+
+All ports bind to `127.0.0.1`. CockroachDB runs `--insecure`: **local development only**.
+
+## Test
+
+```bash
+make test      # unit tests, vet, gofmt check, -race
+TEST_DATABASE_URL='postgres://user:pw@localhost:5432/db?sslmode=disable' \
+TEST_REDIS_URL='redis://localhost:6379/0' make test      # + integration tests
+```
+
+Integration tests run the real pipeline in-process (API → signed event → ingest → log → materializer → SQL) against live PostgreSQL and Redis. **The store tests `DROP` the state tables — use a throwaway database and Redis.** Packages run one at a time (`-p 1`) because they share that database.
+
+## How it works
+
+**Event envelope** — see `backend/internal/event`. Fields: `id`, `type`, `key_id`, `actor`, `subject`, `geo?`, `payload`, `proof?`, `timestamp`, `signature`. `key_id` (not in the original spec) selects the producer's public key so keys can rotate.
+
+**Signing** — the signature is ed25519 over the *canonical form* of the event: JSON without `signature`, object keys sorted, no insignificant whitespace, numbers kept verbatim. Any language can implement this; key order and whitespace on the wire don't matter.
+
+**Ingest guarantees** — strict JSON (unknown fields rejected), ≤ 64 KB body, ≤ 32 KB payload, known type and role, lowercase UUIDs, timestamp not > 5 min in the future, valid signature from a known key. `202` is returned only after the broker acknowledged with all in-sync replicas. Events are keyed by `subject.id`, so all events about one entity are ordered.
+
+**Materializer guarantees** — at-least-once delivery, exactly-once effect: the dedupe row (`events_applied`) and the state change commit in one transaction. Transient failures retry with backoff and block the partition (correct ordering over throughput). Payloads that can never apply go to `events.dlq` with the error in a header and do not block the stream. Offsets commit only after success. Illegal listing transitions (e.g. `sold` from `draft`) are ignored. `user.deleted` anonymises PII and later updates cannot resurrect it.
+
+**Money** — integer cents only. `display_price = base + base × markup%`, rounded half-up (`35,000 → 38,500` at 10%).
+
+**State tables have no foreign keys** by design: partitions are per-subject, so cross-entity ordering is eventual. The whole schema can be rebuilt by replaying the log.
+
+## Authentication and security model (Week 2)
+
+- **Passwordless:** phone + 6-digit OTP. Codes are stored only as keyed hashes (HMAC-SHA256 with `OTP_PEPPER`), single-use, attempt-limited; concurrent use of one code succeeds exactly once (tested).
+- **Tokens:** short-lived HS256 access JWT (only one header form is accepted, so `alg=none` and algorithm confusion fail) bound to a Redis session; logout, deletion or refresh-token theft kills the session and every access token with it, immediately.
+- **Rotating refresh tokens** stored as SHA-256 hashes, with reuse detection.
+- **Writes are events, reads are state:** the API never writes derived tables. Mutating calls wait up to 3 s for the materializer so clients get read-your-writes; signup issues no tokens until the account is confirmed to exist.
+- **Abuse limits:** per-IP limits on auth endpoints (fail closed), per-user limit on the rest, per-number OTP limits, strict body size/shape checks, one shop per user.
+- **Privacy:** `user.deleted` anonymises the row, clears consents, suspends the shop and ends all sessions; the consent audit log keeps user ids only. No phone numbers or codes are written to request logs.
+- **Production guard:** the API refuses to start in `APP_ENV=production` with the dev SMS sender (it prints codes). Production uses `SMS_PROVIDER=africastalking` with `AT_USERNAME`, `AT_API_KEY`, optional `AT_SENDER_ID`.
+
+## Live-camera capture (Week 3)
+
+A seller can only add a photo by taking it live, in the real app, on a real device. The server enforces it; the client merely cooperates. Full protocol: [docs/CAPTURE_PROTOCOL.md](docs/CAPTURE_PROTOCOL.md).
+
+- **Single-use nonce** (Redis, 5 min TTL, bound to the user, burned on first use or on any failed attempt) must be obtained before the camera opens.
+- **The server reads the photo itself**: SHA-256 must match `sensor_hash`; the JPEG must decode (with a decompression-bomb guard); its own EXIF timestamp must agree with the claimed time and be < 5 min old; its own EXIF GPS (if present) must agree with the claimed position; accuracy must be ≤ 100 m. Gallery photos, screenshots (no EXIF) and forged claims fail.
+- **Unique photos:** one SHA-256 can back only one capture platform-wide.
+- **Device attestation** bound to *this nonce and this image* (Google Play Integrity; requires an unmodified Play-recognised app on a device meeting full device integrity). The development verifier is refused in production.
+- **Storage:** original image in S3-compatible storage (MinIO locally, Cloudflare R2 in production); the append-only event `capture.accepted` records the proof chain without the raw attestation token.
+- **Client:** `mobile/packages/sokofiti_capture` (camera plugin directly, no gallery dependency; CI fails if one appears).
+
+## Verification and LLM enrichment (Week 4)
+
+Every accepted capture is judged by the `verifier` service: screen-recapture forensics → (hard reject, before any paid call) → object detection → LLM enrichment → consistency → verdict `verified` / `review` / `rejected`. Details and thresholds: [docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+- **Any LLM, free first:** `LLM_PROVIDERS=gemini,groq,openrouter,deepseek,anthropic` builds an ordered failover chain over OpenAI-compatible providers (Gemini, Groq, OpenRouter, Mistral, Cloudflare, DeepSeek, OpenAI, Together, local Ollama, or any custom one) plus native Anthropic. Per-provider daily caps, rate-limit cool-downs, circuit breaker, and a retry-for-an-hour fallback. **Free tiers are disabled by default in production** (they may train on submitted photos); EXIF/GPS is stripped before any image leaves the platform. See [docs/LLM_PROVIDERS.md](docs/LLM_PROVIDERS.md).
+- **Models are optional until you have them:** the heavy models run in a small generic ONNX service (`tools/modelrunner`, weights in `models/`); without weights the object check is skipped and a built-in spectral heuristic provides review-only screen detection. **No trained weights ship with this repo**: the screen classifier needs your labelled data and the detector should be fine-tuned on local goods (`models/README.md`).
+- **Honest limits:** the heuristic is calibrated on synthetic images only and can never reject on its own; `review` is a status, not yet a moderation workflow.
+
+## Listings (Week 5)
+
+A seller turns a verified photo into a listing with one call (the AI suggestion pre-fills title, description, category and condition; the seller sets the price). Rules enforced and tested: the photo must be within **100 m of the shop**; a photo that needed review, or a category the camera contradicts, makes a **flagged** (unpublishable) listing; sellers see only the **base price**, buyers only the **display price** (base + 5-20 % markup, per category); the public photo is a **re-encoded copy with no EXIF/GPS**; one photo backs exactly one listing, even under a race; listings **expire after 30 days** (a `scheduler` service) and are renewable. See [docs/LISTINGS.md](docs/LISTINGS.md).
+
+## Layout
+
+```
+backend/   Go services: cmd/{ingest,materializer,sokotool}, internal/*, migrations/
+mobile/    Flutter: packages/sokofiti_capture (Week 3); apps follow        web/   Next.js dashboards + SEO (Week 12+)
+infra/     Pulumi (Week 16)              docs/  API docs and runbooks
+```
+
+## Verified vs. not yet verified
+
+**Verified in development (Go backend):** all tests pass under `-race` (17 packages, repeated runs), against PostgreSQL 16 and Redis 7, 82.7% statement coverage (86-100% on the rule-heavy packages: `listing`, `enrich`, `vision`, `imaging`, `llm`, `verify`, `capture`, `attest`, `auth`, `store`; the Kafka adapter in `bus` and the timer loops are not covered). **Mutation testing:** across Weeks 3-5 about 70 deliberate breakages of security, pricing and lifecycle rules were each run against the suite; every one was caught except one survivor, which exposed a redundant check that was replaced by a properly tested race handler. Method notes that matter: the runs refuse to start without a passing baseline, ignore failures caused by infrastructure (the sandbox's database dies periodically), run one at a time under a lock, and verify the source tree is byte-identical afterwards. Other highlights: the S3 signer reproduces AWS's published SigV4 vector; attestation vectors were computed independently in Python; the Go client, the Python model runner and **real ONNX Runtime agree to 5 decimal places** (`make test-models`); the full path API -> signed event -> log -> materializer + verifier -> database -> API runs in-process, including provider outages, an hour of retries, redelivery, a corrupt-image capture, and racing requests. The `api` and `verifier` binaries refuse unsafe configuration.
+
+**Not yet exercised: please run these and report anything that fails:**
+- **Real LLM providers.** Every adapter is tested against fake servers that check the exact wire format each API documents, never against the live services. Provider default model names and free-tier terms are from memory and may be out of date (override them; see docs/LLM_PROVIDERS.md).
+- **Trained models.** Nothing here has seen a real photo of a screen or a real market stall. The moiré heuristic's thresholds come from synthetic data; measure its false-positive rate on real captures before trusting it.
+- **Flutter package and Kotlin snippet:** never compiled (no Flutter SDK here). Hand-reviewed; expect small fixes. A real phone is the decisive test.
+- **Play Integrity against Google, EXIF on real phones** (the ±10 s EXIF/claim tolerance may need tuning).
+- **`docker compose`** (images, health checks, `rpk`/`mc` flags written from documentation, never run), the Redpanda adapter on a live broker, SQL on CockroachDB itself, the Africa's Talking sender against the live API.
+
+## Known gaps (deliberate, tracked for later weeks)
+
+- Capture: the stripped public image rendition and the 100 m shop-location rule arrive with listings in Week 5; Android only (iOS App Attest later); original images (with GPS tags) are private proof artifacts and must never be served publicly.
+- A genuinely attested device photographing a screen is caught only as well as the screen detectors are; the trained classifier does not exist yet (see above).
+- Consent is recorded (terms, marketing, analytics, discount_unlock) but not yet *enforced* on data use (spec Part C5) — lands with the discount gate in Week 8.
+- No CORS: native apps do not need it; it will be added, allow-listed, with the web dashboards.
+- No email/password for sellers (spec S1 mentions it) and no M-Pesa Till/KES 100 activation fee: those arrive with payments (Week 9). Sellers stay `pending` until verified.
+- The API pre-checks then emits, so two simultaneous requests could both pass; the unique indexes and a 10 s per-key throttle make the loser fail safely, never corrupt data.
+- Location is stored as `lat`/`lng` doubles; migrate to `GEOGRAPHY(POINT, 4326)` with a GiST index when the deck query is built (Week 6).
+- Ingest has no rate limiting; it is internal-only and must sit behind the API gateway, never on the public internet.
+- Single static `INTERNAL_API_TOKEN` on the read API; replace with service identity (mTLS/JWT) before multi-service rollout.
+- `events_applied` grows forever; add retention once replay windows are defined.
+- Observability is structured JSON logs + health checks; OpenTelemetry tracing and metrics are next.

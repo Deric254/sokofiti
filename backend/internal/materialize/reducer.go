@@ -1,0 +1,529 @@
+// Package materialize folds the event log into queryable state.
+package materialize
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/dericbi/sokofiti/backend/internal/event"
+)
+
+// Stmt is one parameterised SQL statement.
+type Stmt struct {
+	SQL  string
+	Args []any
+}
+
+const (
+	MaxPriceCents = 1_000_000_000_00 // KES 1 billion, as cents
+	minMarkup     = 5.0
+	maxMarkup     = 20.0
+	defaultMarkup = 10.0
+)
+
+var (
+	phoneRe     = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
+	conditions  = map[string]bool{"new": true, "used_like_new": true, "used_good": true, "used_fair": true}
+	radii       = map[int]bool{500: true, 1000: true, 2000: true, 5000: true}
+	transitions = map[string][]string{ // listing status -> allowed sources
+		"published": {"draft", "flagged"},
+		"flagged":   {"draft", "published"},
+		"expired":   {"published"},
+		"sold":      {"published"},
+		"deleted":   {"draft", "published", "flagged", "expired"}, // a sold listing is a sale record and stays
+	}
+)
+
+// Reduce is pure: it maps an event to the SQL that applies it. Event types that carry no
+// derived state in this phase return no statements. Malformed payloads return an error.
+func Reduce(e event.Event) ([]Stmt, error) {
+	stmts, err := reduce(e)
+	if err != nil {
+		return nil, &PayloadError{err}
+	}
+	return stmts, nil
+}
+
+// PayloadError marks an event whose payload can never be applied; retrying cannot help.
+type PayloadError struct{ Err error }
+
+func (p *PayloadError) Error() string { return p.Err.Error() }
+func (p *PayloadError) Unwrap() error { return p.Err }
+
+func reduce(e event.Event) ([]Stmt, error) {
+	switch e.Type {
+	case "user.created":
+		return userCreated(e)
+	case "user.updated":
+		return userUpdated(e)
+	case "user.deleted":
+		return []Stmt{
+			{`UPDATE users SET phone_e164 = NULL, display_name = NULL, consumer_needs = '[]',
+				is_premium = false, premium_expires_at = NULL, deleted_at = $2, updated_at = $2 WHERE id = $1`,
+				[]any{e.Subject.ID, e.Timestamp}},
+			{`DELETE FROM consents WHERE user_id = $1`, []any{e.Subject.ID}},
+		}, nil
+	case "consent.granted":
+		return consent(e, true)
+	case "consent.revoked":
+		return consent(e, false)
+	case "seller.updated":
+		return sellerUpdated(e)
+	case "capture.accepted":
+		return captureAccepted(e)
+	case "capture.verified":
+		return captureVerified(e)
+	case "seller.created":
+		return sellerCreated(e)
+	case "seller.verified":
+		return sellerStatus(e, "verified"), nil
+	case "seller.suspended":
+		return sellerStatus(e, "suspended"), nil
+	case "listing.created":
+		return listingCreated(e)
+	case "listing.updated":
+		return listingUpdated(e)
+	case "listing.published":
+		return listingPublished(e)
+	case "listing.renewed":
+		return listingRenewed(e)
+	case "listing.deleted":
+		return listingStatus(e, "deleted"), nil
+	case "listing.flagged":
+		return listingFlagged(e)
+	case "listing.expired":
+		return listingStatus(e, "expired"), nil
+	case "listing.sold":
+		return listingStatus(e, "sold"), nil
+	}
+	return nil, nil
+}
+
+func decode(e event.Event, v any) error {
+	if err := json.Unmarshal(e.Payload, v); err != nil {
+		return fmt.Errorf("%s payload: %w", e.Type, err)
+	}
+	return nil
+}
+
+func userCreated(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Phone       string  `json:"phone"`
+		DisplayName *string `json:"display_name"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if !phoneRe.MatchString(p.Phone) {
+		return nil, fmt.Errorf("user.created: phone must be E.164")
+	}
+	return []Stmt{{`INSERT INTO users (id, phone_e164, display_name, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $4) ON CONFLICT (id) DO NOTHING`,
+		[]any{e.Subject.ID, p.Phone, trimPtr(p.DisplayName), e.Timestamp}}}, nil
+}
+
+func userUpdated(e event.Event) ([]Stmt, error) {
+	var p struct {
+		DisplayName      *string          `json:"display_name"`
+		ConsumerNeeds    *json.RawMessage `json:"consumer_needs"`
+		IsPremium        *bool            `json:"is_premium"`
+		PremiumExpiresAt *time.Time       `json:"premium_expires_at"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	var needs any
+	if p.ConsumerNeeds != nil {
+		if len(*p.ConsumerNeeds) == 0 || (*p.ConsumerNeeds)[0] != '[' {
+			return nil, fmt.Errorf("user.updated: consumer_needs must be an array")
+		}
+		needs = string(*p.ConsumerNeeds)
+	}
+	return []Stmt{{`UPDATE users SET
+			display_name = COALESCE($2, display_name),
+			consumer_needs = COALESCE($3::JSONB, consumer_needs),
+			is_premium = COALESCE($4, is_premium),
+			premium_expires_at = COALESCE($5, premium_expires_at),
+			updated_at = $6
+		WHERE id = $1 AND deleted_at IS NULL`,
+		[]any{e.Subject.ID, trimPtr(p.DisplayName), needs, p.IsPremium, p.PremiumExpiresAt, e.Timestamp}}}, nil
+}
+
+func sellerCreated(e event.Event) ([]Stmt, error) {
+	var p struct {
+		UserID   string  `json:"user_id"`
+		ShopName string  `json:"shop_name"`
+		Lat      float64 `json:"lat"`
+		Lng      float64 `json:"lng"`
+		RadiusM  int     `json:"radius_m"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if p.RadiusM == 0 {
+		p.RadiusM = 2000
+	}
+	switch {
+	case !validUUID(p.UserID):
+		return nil, fmt.Errorf("seller.created: user_id must be a uuid")
+	case strings.TrimSpace(p.ShopName) == "" || len(p.ShopName) > 120:
+		return nil, fmt.Errorf("seller.created: shop_name must be 1..120 chars")
+	case !validCoords(p.Lat, p.Lng):
+		return nil, fmt.Errorf("seller.created: invalid coordinates")
+	case !radii[p.RadiusM]:
+		return nil, fmt.Errorf("seller.created: radius_m must be 500, 1000, 2000 or 5000")
+	}
+	return []Stmt{{`INSERT INTO sellers (id, user_id, shop_name, lat, lng, radius_m, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7) ON CONFLICT (id) DO NOTHING`,
+		[]any{e.Subject.ID, p.UserID, strings.TrimSpace(p.ShopName), p.Lat, p.Lng, p.RadiusM, e.Timestamp}}}, nil
+}
+
+func sellerUpdated(e event.Event) ([]Stmt, error) {
+	var p struct {
+		ShopName *string `json:"shop_name"`
+		RadiusM  *int    `json:"radius_m"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if p.ShopName != nil && (strings.TrimSpace(*p.ShopName) == "" || len(*p.ShopName) > 120) {
+		return nil, fmt.Errorf("seller.updated: shop_name must be 1..120 chars")
+	}
+	if p.RadiusM != nil && !radii[*p.RadiusM] {
+		return nil, fmt.Errorf("seller.updated: radius_m must be 500, 1000, 2000 or 5000")
+	}
+	return []Stmt{{`UPDATE sellers SET shop_name = COALESCE($2, shop_name), radius_m = COALESCE($3, radius_m),
+		updated_at = $4 WHERE id = $1`, []any{e.Subject.ID, trimPtr(p.ShopName), p.RadiusM, e.Timestamp}}}, nil
+}
+
+// ConsentPurposes are the purposes a user can grant or revoke. "terms" can be granted only.
+var ConsentPurposes = map[string]bool{"marketing": true, "analytics": true, "discount_unlock": true, "terms": true}
+
+func consent(e event.Event, granted bool) ([]Stmt, error) {
+	var p struct {
+		Purpose string `json:"purpose"`
+		Version string `json:"version"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if !ConsentPurposes[p.Purpose] {
+		return nil, fmt.Errorf("%s: unknown purpose %q", e.Type, p.Purpose)
+	}
+	if p.Purpose == "terms" && !granted {
+		return nil, fmt.Errorf("%s: terms acceptance cannot be revoked", e.Type)
+	}
+	return []Stmt{
+		{`INSERT INTO consent_log (event_id, user_id, purpose, version, granted, at) VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (event_id) DO NOTHING`, []any{e.ID, e.Subject.ID, p.Purpose, p.Version, granted, e.Timestamp}},
+		{`INSERT INTO consents (user_id, purpose, granted, updated_at) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (user_id, purpose) DO UPDATE SET granted = EXCLUDED.granted, updated_at = EXCLUDED.updated_at
+			WHERE consents.updated_at <= EXCLUDED.updated_at`, []any{e.Subject.ID, p.Purpose, granted, e.Timestamp}},
+	}, nil
+}
+
+var (
+	imageKeyRe   = regexp.MustCompile(`^captures/[0-9a-f-]{36}/[0-9a-f-]{36}\.jpg$`)
+	sensorHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+func captureAccepted(e event.Event) ([]Stmt, error) {
+	var p struct {
+		SellerID    string          `json:"seller_id"`
+		ImageKey    string          `json:"image_key"`
+		ContentType string          `json:"content_type"`
+		Bytes       int             `json:"bytes"`
+		Width       int             `json:"width"`
+		Height      int             `json:"height"`
+		SensorHash  string          `json:"sensor_hash"`
+		Nonce       string          `json:"nonce"`
+		ExifAt      time.Time       `json:"exif_at"`
+		Lat         float64         `json:"lat"`
+		Lng         float64         `json:"lng"`
+		AccuracyM   float64         `json:"accuracy_m"`
+		Proof       json.RawMessage `json:"proof"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	switch {
+	case !validUUID(p.SellerID) || !validUUID(p.Nonce):
+		return nil, fmt.Errorf("capture.accepted: seller_id and nonce must be uuids")
+	case !imageKeyRe.MatchString(p.ImageKey) || p.ContentType != "image/jpeg":
+		return nil, fmt.Errorf("capture.accepted: invalid image reference")
+	case !sensorHashRe.MatchString(p.SensorHash):
+		return nil, fmt.Errorf("capture.accepted: sensor_hash must be hex sha-256")
+	case p.Bytes <= 0 || p.Width <= 0 || p.Height <= 0 || p.ExifAt.IsZero():
+		return nil, fmt.Errorf("capture.accepted: invalid image metadata")
+	case !validCoords(p.Lat, p.Lng) || p.AccuracyM <= 0:
+		return nil, fmt.Errorf("capture.accepted: invalid position")
+	}
+	proof := "{}"
+	if len(p.Proof) > 0 {
+		if p.Proof[0] != '{' {
+			return nil, fmt.Errorf("capture.accepted: proof must be an object")
+		}
+		proof = string(p.Proof)
+	}
+	return []Stmt{{`INSERT INTO captures (id, seller_id, user_id, image_key, content_type, bytes, width, height,
+			sensor_hash, nonce, exif_at, lat, lng, accuracy_m, proof, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::JSONB, $16)
+		ON CONFLICT (id) DO NOTHING`,
+		[]any{e.Subject.ID, p.SellerID, e.Actor.ID, p.ImageKey, p.ContentType, p.Bytes, p.Width, p.Height,
+			p.SensorHash, p.Nonce, p.ExifAt, p.Lat, p.Lng, p.AccuracyM, proof, e.Timestamp}}}, nil
+}
+
+// VerificationStatuses are the outcomes of the vision pipeline.
+var VerificationStatuses = map[string]bool{"verified": true, "review": true, "rejected": true,
+	"pending_enrichment": true, "enrichment_failed": true}
+
+// captureVerified records the pipeline's verdict. Only captures still awaiting a verdict can change,
+// so a redelivered or duplicate result can never overwrite a final one.
+func captureVerified(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Status       string          `json:"status"`
+		Reasons      []string        `json:"reasons"`
+		Verification json.RawMessage `json:"verification"`
+		Enrichment   json.RawMessage `json:"enrichment"`
+		Attempts     int             `json:"attempts"`
+		NextRetryAt  *time.Time      `json:"next_retry_at"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	switch {
+	case !VerificationStatuses[p.Status]:
+		return nil, fmt.Errorf("capture.verified: unknown status %q", p.Status)
+	case p.Attempts < 0 || p.Attempts > 100:
+		return nil, fmt.Errorf("capture.verified: invalid attempts")
+	case len(p.Verification) == 0 || p.Verification[0] != '{':
+		return nil, fmt.Errorf("capture.verified: verification must be an object")
+	case p.Status == "pending_enrichment" && p.NextRetryAt == nil:
+		return nil, fmt.Errorf("capture.verified: pending_enrichment needs next_retry_at")
+	}
+	enrichment, reasons := any(nil), "[]"
+	if len(p.Enrichment) > 0 && string(p.Enrichment) != "null" {
+		if p.Enrichment[0] != '{' {
+			return nil, fmt.Errorf("capture.verified: enrichment must be an object")
+		}
+		enrichment = string(p.Enrichment)
+	}
+	if len(p.Reasons) > 0 {
+		b, _ := json.Marshal(p.Reasons)
+		reasons = string(b)
+	}
+	return []Stmt{{`UPDATE captures SET status = $2, verification = $3::JSONB, enrichment = $4::JSONB, reasons = $5::JSONB,
+			attempts = $6, next_retry_at = $7, verified_at = $8
+		WHERE id = $1 AND status IN ('accepted', 'pending_enrichment')`,
+		[]any{e.Subject.ID, p.Status, string(p.Verification), enrichment, reasons, p.Attempts, p.NextRetryAt, e.Timestamp}}}, nil
+}
+
+func sellerStatus(e event.Event, status string) []Stmt {
+	return []Stmt{{`UPDATE sellers SET status = $2, updated_at = $3 WHERE id = $1`,
+		[]any{e.Subject.ID, status, e.Timestamp}}}
+}
+
+type listingFields struct {
+	SellerID       string          `json:"seller_id"`
+	Title          string          `json:"title"`
+	Description    string          `json:"description"`
+	Category       string          `json:"category"`
+	Subcategory    string          `json:"subcategory"`
+	Condition      string          `json:"condition"`
+	BasePriceCents int64           `json:"base_price_cents"`
+	MarkupPercent  *float64        `json:"markup_percent"`
+	Lat            float64         `json:"lat"`
+	Lng            float64         `json:"lng"`
+	ProofChain     json.RawMessage `json:"proof_chain"`
+	CaptureID      string          `json:"capture_id"`
+}
+
+func listingCreated(e event.Event) ([]Stmt, error) {
+	var p listingFields
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	markup := markupOrDefault(p.MarkupPercent)
+	switch {
+	case !validUUID(p.SellerID):
+		return nil, fmt.Errorf("listing.created: seller_id must be a uuid")
+	case strings.TrimSpace(p.Title) == "" || len(p.Title) > 200:
+		return nil, fmt.Errorf("listing.created: title must be 1..200 chars")
+	case p.Category == "":
+		return nil, fmt.Errorf("listing.created: category is required")
+	case !conditions[p.Condition]:
+		return nil, fmt.Errorf("listing.created: invalid condition")
+	case p.BasePriceCents <= 0 || p.BasePriceCents > MaxPriceCents:
+		return nil, fmt.Errorf("listing.created: base_price_cents out of range")
+	case markup < minMarkup || markup > maxMarkup:
+		return nil, fmt.Errorf("listing.created: markup_percent must be %v..%v", minMarkup, maxMarkup)
+	case !validCoords(p.Lat, p.Lng):
+		return nil, fmt.Errorf("listing.created: invalid coordinates")
+	}
+	proof := "{}"
+	if len(p.ProofChain) > 0 {
+		if p.ProofChain[0] != '{' {
+			return nil, fmt.Errorf("listing.created: proof_chain must be an object")
+		}
+		proof = string(p.ProofChain)
+	}
+	var capture any
+	if p.CaptureID != "" {
+		if !validUUID(p.CaptureID) {
+			return nil, fmt.Errorf("listing.created: capture_id must be a uuid")
+		}
+		capture = p.CaptureID
+	}
+	stmts := []Stmt{{`INSERT INTO listings (id, seller_id, title, description, category, subcategory, condition,
+			base_price_cents, markup_percent, display_price_cents, lat, lng, proof_chain, capture_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::JSONB, $14, $15, $15)
+		ON CONFLICT (id) DO NOTHING`,
+		[]any{e.Subject.ID, p.SellerID, strings.TrimSpace(p.Title), p.Description, p.Category, p.Subcategory,
+			p.Condition, p.BasePriceCents, markup, DisplayPrice(p.BasePriceCents, markup), p.Lat, p.Lng, proof, capture, e.Timestamp}}}
+	if capture != nil { // the photo is now spent: it can back no other listing
+		stmts = append(stmts, Stmt{`UPDATE captures SET status = 'attached' WHERE id = $1 AND status IN ('verified', 'review')`, []any{capture}})
+	}
+	return stmts, nil
+}
+
+// listingUpdated applies seller-editable fields. Display price is recomputed in SQL from the
+// resulting base price and markup, so the buffer can never drift from either.
+func listingUpdated(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Title          *string  `json:"title"`
+		Description    *string  `json:"description"`
+		BasePriceCents *int64   `json:"base_price_cents"`
+		Category       *string  `json:"category"`
+		Subcategory    *string  `json:"subcategory"`
+		Condition      *string  `json:"condition"`
+		MarkupPercent  *float64 `json:"markup_percent"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.Title != nil && (strings.TrimSpace(*p.Title) == "" || len(*p.Title) > 200):
+		return nil, fmt.Errorf("listing.updated: title must be 1..200 chars")
+	case p.BasePriceCents != nil && (*p.BasePriceCents <= 0 || *p.BasePriceCents > MaxPriceCents):
+		return nil, fmt.Errorf("listing.updated: base_price_cents out of range")
+	case p.Condition != nil && !conditions[*p.Condition]:
+		return nil, fmt.Errorf("listing.updated: invalid condition")
+	case p.Category != nil && strings.TrimSpace(*p.Category) == "":
+		return nil, fmt.Errorf("listing.updated: category must not be empty")
+	case p.MarkupPercent != nil && (*p.MarkupPercent < minMarkup || *p.MarkupPercent > maxMarkup):
+		return nil, fmt.Errorf("listing.updated: markup_percent must be %v..%v", minMarkup, maxMarkup)
+	}
+	return []Stmt{{`UPDATE listings SET
+			title = COALESCE($2, title),
+			description = COALESCE($3, description),
+			category = COALESCE($6, category),
+			subcategory = COALESCE($7, subcategory),
+			condition = COALESCE($8, condition),
+			markup_percent = COALESCE($9::NUMERIC, markup_percent),
+			base_price_cents = COALESCE($4::BIGINT, base_price_cents),
+			display_price_cents = COALESCE($4::BIGINT, base_price_cents)
+				+ (COALESCE($4::BIGINT, base_price_cents) * (COALESCE($9::NUMERIC, markup_percent) * 100)::BIGINT + 5000) / 10000,
+			updated_at = $5
+		WHERE id = $1 AND status IN ('draft', 'published', 'flagged')`,
+		[]any{e.Subject.ID, trimPtr(p.Title), p.Description, p.BasePriceCents, e.Timestamp, p.Category, p.Subcategory, p.Condition, p.MarkupPercent}}}, nil
+}
+
+var imageKeyPublicRe = regexp.MustCompile(`^public/listings/[0-9a-f-]{36}\.jpg$`)
+
+// listingPublished makes a draft live. expires_at and the stripped public image are optional so that
+// events from older producers still apply.
+func listingPublished(e event.Event) ([]Stmt, error) {
+	var p struct {
+		ExpiresAt      *time.Time `json:"expires_at"`
+		PublicImageKey *string    `json:"public_image_key"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if p.PublicImageKey != nil && !imageKeyPublicRe.MatchString(*p.PublicImageKey) {
+		return nil, fmt.Errorf("listing.published: invalid public_image_key")
+	}
+	return []Stmt{{`UPDATE listings SET status = 'published', published_at = COALESCE(published_at, $2), expires_at = $3,
+			public_image_key = COALESCE($4, public_image_key), flag_reason = NULL, updated_at = $2
+		WHERE id = $1 AND status IN ('draft', 'flagged')`,
+		[]any{e.Subject.ID, e.Timestamp, p.ExpiresAt, p.PublicImageKey}}}, nil
+}
+
+// listingRenewed extends a live listing, or relists an expired one, for another term.
+func listingRenewed(e event.Event) ([]Stmt, error) {
+	var p struct {
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if p.ExpiresAt == nil {
+		return nil, fmt.Errorf("listing.renewed: expires_at is required")
+	}
+	return []Stmt{{`UPDATE listings SET status = 'published', expires_at = $2, updated_at = $3
+		WHERE id = $1 AND status IN ('published', 'expired')`, []any{e.Subject.ID, *p.ExpiresAt, e.Timestamp}}}, nil
+}
+
+// FlagReasons are the recorded reasons a listing was held for review.
+var FlagReasons = map[string]bool{"capture_review": true, "category_mismatch": true, "no_object_detected": true, "object_inconclusive": true}
+
+func listingFlagged(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if p.Reason != "" && !FlagReasons[p.Reason] {
+		return nil, fmt.Errorf("listing.flagged: unknown reason %q", p.Reason)
+	}
+	return []Stmt{{`UPDATE listings SET status = 'flagged', flag_reason = NULLIF($2, ''), updated_at = $3
+		WHERE id = $1 AND status IN ('draft', 'published')`, []any{e.Subject.ID, p.Reason, e.Timestamp}}}, nil
+}
+
+// listingStatus applies the simple terminal transitions (expired, sold, deleted); illegal ones match no row.
+func listingStatus(e event.Event, to string) []Stmt {
+	from := transitions[to]
+	holders := make([]string, len(from))
+	args := []any{e.Subject.ID, to, e.Timestamp}
+	for i, f := range from {
+		holders[i] = fmt.Sprintf("$%d", i+4)
+		args = append(args, f)
+	}
+	return []Stmt{{fmt.Sprintf(`UPDATE listings SET status = $2, updated_at = $3,
+			sold_at = CASE WHEN $2 = 'sold' THEN $3 ELSE sold_at END
+		WHERE id = $1 AND status IN (%s)`, strings.Join(holders, ", ")), args}}
+}
+
+// DisplayPrice is base + markup%, rounded half-up, in integer cents (no float drift on money).
+func DisplayPrice(baseCents int64, markupPercent float64) int64 {
+	bp := int64(math.Round(markupPercent * 100))
+	return baseCents + (baseCents*bp+5000)/10000
+}
+
+func markupOrDefault(m *float64) float64 {
+	if m == nil {
+		return defaultMarkup
+	}
+	return *m
+}
+
+func trimPtr(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	t := strings.TrimSpace(*s)
+	return &t
+}
+
+func validCoords(lat, lng float64) bool {
+	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && !(lat == 0 && lng == 0)
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func validUUID(s string) bool { return uuidRe.MatchString(s) }
