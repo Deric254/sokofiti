@@ -68,7 +68,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if _, err := st.DB.Exec(`DROP TABLE IF EXISTS events_applied, users, sellers, listings, consents, consent_log, captures CASCADE`); err != nil {
+	if _, err := st.DB.Exec(`DROP TABLE IF EXISTS events_applied, users, sellers, listings, consents, consent_log, captures, swipes, deck_audit CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Migrate(ctx, migrations.FS); err != nil {
@@ -92,11 +92,16 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
-// emit signs and posts one event through the real ingest handler.
+// emit signs and posts one event through the real ingest handler, timestamped now.
 func (e *env) emit(t *testing.T, id, typ, subject, payload string) {
 	t.Helper()
+	e.emitAt(t, id, typ, subject, payload, e.tick())
+}
+
+// emitAt is emit with an explicit event timestamp, to model events arriving out of order.
+func (e *env) emitAt(t *testing.T, id, typ, subject, payload string, ts time.Time) {
+	t.Helper()
 	e.n++
-	ts := e.tick()
 	if id == "" {
 		id = fmt.Sprintf("00000000-0000-4000-8000-%012d", e.n)
 	}
@@ -391,4 +396,32 @@ func TestMalformedVerdictsAreParked(t *testing.T) {
 		t.Fatalf("dead letters = %d, want %d", n, len(bad))
 	}
 	e.captureState(t, "accepted") // none of them changed state
+}
+
+// Events can arrive out of order (retries, replays, different partitions). A swipe that happened
+// earlier must never overwrite the buyer's later decision about the same listing.
+func TestAStaleSwipeNeverOverwritesANewerOne(t *testing.T) {
+	e := newEnv(t)
+	action := func() (a string) {
+		_ = e.st.DB.QueryRow(`SELECT action FROM swipes WHERE buyer_id = $1 AND listing_id = $2`, userID, listingID).Scan(&a)
+		return
+	}
+	e.emitAt(t, "", "swipe.left", listingID, `{}`, e.clock.Add(30*time.Second)) // the later decision
+	for i := 0; i < 200 && action() != "left"; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.emitAt(t, "", "swipe.right", listingID, `{}`, e.clock.Add(-60*time.Second)) // an older one, delivered late
+	e.emit(t, "", "user.created", sellerID, `{"phone":"+254700000077"}`)          // marker: applied after the event above
+	e.state(t, "users", sellerID, "phone_e164", "+254700000077")
+	if a := action(); a != "left" {
+		t.Fatalf("a stale right swipe overwrote the newer left swipe: action = %s", a)
+	}
+	// and the reverse order converges to the same answer
+	e.emitAt(t, "", "swipe.right", listingID, `{}`, e.clock.Add(120*time.Second))
+	for i := 0; i < 200 && action() != "right"; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if a := action(); a != "right" {
+		t.Fatalf("a newer swipe must win: action = %s", a)
+	}
 }

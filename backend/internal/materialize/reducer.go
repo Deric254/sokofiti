@@ -25,6 +25,9 @@ const (
 	defaultMarkup = 10.0
 )
 
+// BuyerRadii are the browsing radii a buyer may choose, in metres (spec 1.5).
+var BuyerRadii = map[int]bool{500: true, 1000: true, 2000: true, 5000: true, 10000: true}
+
 var (
 	phoneRe     = regexp.MustCompile(`^\+[1-9][0-9]{7,14}$`)
 	conditions  = map[string]bool{"new": true, "used_like_new": true, "used_good": true, "used_fair": true}
@@ -73,6 +76,10 @@ func reduce(e event.Event) ([]Stmt, error) {
 		return consent(e, false)
 	case "seller.updated":
 		return sellerUpdated(e)
+	case "swipe.right", "swipe.left", "swipe.up", "swipe.down":
+		return swiped(e)
+	case "deck.assembled":
+		return deckAssembled(e)
 	case "capture.accepted":
 		return captureAccepted(e)
 	case "capture.verified":
@@ -132,9 +139,13 @@ func userUpdated(e event.Event) ([]Stmt, error) {
 		ConsumerNeeds    *json.RawMessage `json:"consumer_needs"`
 		IsPremium        *bool            `json:"is_premium"`
 		PremiumExpiresAt *time.Time       `json:"premium_expires_at"`
+		RadiusM          *int             `json:"radius_m"`
 	}
 	if err := decode(e, &p); err != nil {
 		return nil, err
+	}
+	if p.RadiusM != nil && !BuyerRadii[*p.RadiusM] {
+		return nil, fmt.Errorf("user.updated: radius_m must be 500, 1000, 2000, 5000 or 10000")
 	}
 	var needs any
 	if p.ConsumerNeeds != nil {
@@ -148,9 +159,10 @@ func userUpdated(e event.Event) ([]Stmt, error) {
 			consumer_needs = COALESCE($3::JSONB, consumer_needs),
 			is_premium = COALESCE($4, is_premium),
 			premium_expires_at = COALESCE($5, premium_expires_at),
+			radius_m = COALESCE($7, radius_m),
 			updated_at = $6
 		WHERE id = $1 AND deleted_at IS NULL`,
-		[]any{e.Subject.ID, trimPtr(p.DisplayName), needs, p.IsPremium, p.PremiumExpiresAt, e.Timestamp}}}, nil
+		[]any{e.Subject.ID, trimPtr(p.DisplayName), needs, p.IsPremium, p.PremiumExpiresAt, e.Timestamp, p.RadiusM}}}, nil
 }
 
 func sellerCreated(e event.Event) ([]Stmt, error) {
@@ -177,8 +189,8 @@ func sellerCreated(e event.Event) ([]Stmt, error) {
 	case !radii[p.RadiusM]:
 		return nil, fmt.Errorf("seller.created: radius_m must be 500, 1000, 2000 or 5000")
 	}
-	return []Stmt{{`INSERT INTO sellers (id, user_id, shop_name, lat, lng, radius_m, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $7) ON CONFLICT (id) DO NOTHING`,
+	return []Stmt{{`INSERT INTO sellers (id, user_id, shop_name, lat, lng, radius_m, location, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, ST_SetSRID(ST_MakePoint($5, $4), 4326)::GEOGRAPHY, $7, $7) ON CONFLICT (id) DO NOTHING`,
 		[]any{e.Subject.ID, p.UserID, strings.TrimSpace(p.ShopName), p.Lat, p.Lng, p.RadiusM, e.Timestamp}}}, nil
 }
 
@@ -379,8 +391,8 @@ func listingCreated(e event.Event) ([]Stmt, error) {
 		capture = p.CaptureID
 	}
 	stmts := []Stmt{{`INSERT INTO listings (id, seller_id, title, description, category, subcategory, condition,
-			base_price_cents, markup_percent, display_price_cents, lat, lng, proof_chain, capture_id, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::JSONB, $14, $15, $15)
+			base_price_cents, markup_percent, display_price_cents, lat, lng, location, proof_chain, capture_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, ST_SetSRID(ST_MakePoint($12, $11), 4326)::GEOGRAPHY, $13::JSONB, $14, $15, $15)
 		ON CONFLICT (id) DO NOTHING`,
 		[]any{e.Subject.ID, p.SellerID, strings.TrimSpace(p.Title), p.Description, p.Category, p.Subcategory,
 			p.Condition, p.BasePriceCents, markup, DisplayPrice(p.BasePriceCents, markup), p.Lat, p.Lng, proof, capture, e.Timestamp}}}
@@ -527,3 +539,69 @@ func validCoords(lat, lng float64) bool {
 var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func validUUID(s string) bool { return uuidRe.MatchString(s) }
+
+// swiped records a buyer's action on a listing. The counter statement runs before the upsert so a
+// repeated right swipe (a client retry, or an event replay with a new id) is never counted twice.
+func swiped(e event.Event) ([]Stmt, error) {
+	action := strings.TrimPrefix(e.Type, "swipe.")
+	if !validUUID(e.Actor.ID) || !validUUID(e.Subject.ID) {
+		return nil, fmt.Errorf("%s: actor and subject must be uuids", e.Type)
+	}
+	stmts := []Stmt{}
+	if action == "right" {
+		stmts = append(stmts, Stmt{`UPDATE listings SET right_swipes = right_swipes + 1
+			WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM swipes WHERE buyer_id = $2 AND listing_id = $1 AND action = 'right')`,
+			[]any{e.Subject.ID, e.Actor.ID}})
+	}
+	return append(stmts,
+		Stmt{`UPDATE listings SET last_swiped_at = GREATEST(COALESCE(last_swiped_at, $2), $2) WHERE id = $1`, []any{e.Subject.ID, e.Timestamp}},
+		Stmt{`INSERT INTO swipes (buyer_id, listing_id, action, at) VALUES ($1, $2, $3, $4)
+			ON CONFLICT (buyer_id, listing_id) DO UPDATE SET action = EXCLUDED.action, at = EXCLUDED.at WHERE swipes.at <= EXCLUDED.at`,
+			[]any{e.Actor.ID, e.Subject.ID, action, e.Timestamp}}), nil
+}
+
+const maxDeckSlots = 12
+
+// deckAssembled records one deck: an audit row per slot, and one impression per listing shown.
+func deckAssembled(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Slots []struct {
+			Listing    string  `json:"listing_id"`
+			Seller     string  `json:"seller_id"`
+			Type       string  `json:"slot_type"`
+			Score      float64 `json:"score"`
+			Boost      float64 `json:"boost_applied"`
+			NewListing bool    `json:"new_listing"`
+		} `json:"slots"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	if !validUUID(e.Actor.ID) || !validUUID(e.Subject.ID) {
+		return nil, fmt.Errorf("deck.assembled: actor and subject must be uuids")
+	}
+	if len(p.Slots) == 0 || len(p.Slots) > maxDeckSlots {
+		return nil, fmt.Errorf("deck.assembled: a deck has 1..%d slots", maxDeckSlots)
+	}
+	seen := map[string]bool{}
+	var stmts []Stmt
+	for i, sl := range p.Slots {
+		switch {
+		case !validUUID(sl.Listing) || !validUUID(sl.Seller):
+			return nil, fmt.Errorf("deck.assembled: slot %d needs listing and seller uuids", i)
+		case sl.Type != "organic" && sl.Type != "global":
+			return nil, fmt.Errorf("deck.assembled: slot %d has invalid slot_type", i)
+		case math.IsNaN(sl.Score) || math.IsInf(sl.Score, 0) || math.IsNaN(sl.Boost) || math.IsInf(sl.Boost, 0):
+			return nil, fmt.Errorf("deck.assembled: slot %d has a non-finite number", i)
+		case seen[sl.Listing]:
+			return nil, fmt.Errorf("deck.assembled: listing shown twice in one deck")
+		}
+		seen[sl.Listing] = true
+		stmts = append(stmts,
+			Stmt{`INSERT INTO deck_audit (deck_id, position, buyer_id, listing_id, seller_id, slot_type, score, boost_applied, new_listing, assembled_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (deck_id, position) DO NOTHING`,
+				[]any{e.Subject.ID, i + 1, e.Actor.ID, sl.Listing, sl.Seller, sl.Type, sl.Score, sl.Boost, sl.NewListing, e.Timestamp}},
+			Stmt{`UPDATE listings SET impressions = impressions + 1 WHERE id = $1`, []any{sl.Listing}})
+	}
+	return stmts, nil
+}

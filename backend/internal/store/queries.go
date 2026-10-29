@@ -16,6 +16,7 @@ type User struct {
 	DisplayName   string    `json:"display_name"`
 	ConsumerNeeds []string  `json:"consumer_needs"`
 	IsPremium     bool      `json:"is_premium"`
+	RadiusM       int       `json:"radius_m"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -30,12 +31,12 @@ type Seller struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
-const userCols = `id, COALESCE(phone_e164, ''), COALESCE(display_name, ''), consumer_needs::TEXT, is_premium, created_at`
+const userCols = `id, COALESCE(phone_e164, ''), COALESCE(display_name, ''), consumer_needs::TEXT, is_premium, radius_m, created_at`
 
 func (s *Store) scanUser(row *sql.Row) (User, error) {
 	var u User
 	var needs string
-	err := row.Scan(&u.ID, &u.Phone, &u.DisplayName, &needs, &u.IsPremium, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Phone, &u.DisplayName, &needs, &u.IsPremium, &u.RadiusM, &u.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, materialize.ErrNotFound
 	}

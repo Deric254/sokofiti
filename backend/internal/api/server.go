@@ -83,6 +83,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/listings/{id}/image", s.listingImage)
 	mux.HandleFunc("GET /v1/sellers/me/listings", s.authed(s.myListings))
 
+	mux.HandleFunc("GET /v1/deck", s.authed(s.getDeck))
+	mux.HandleFunc("POST /v1/swipe", s.authed(s.swipe))
+	mux.HandleFunc("GET /v1/me/interested", s.authed(s.interested))
+
 	return s.recoverer(s.base(mux))
 }
 

@@ -3,6 +3,7 @@ package materialize
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,7 @@ func TestReduceRejectsBadPayloads(t *testing.T) {
 }
 
 func TestReduceIgnoresStatelessTypes(t *testing.T) {
-	for _, typ := range []string{"swipe.right", "search.executed", "deck.assembled", "payment.completed"} {
+	for _, typ := range []string{"search.executed", "payment.completed", "claim.page_viewed", "boost.purchased"} {
 		if st, err := Reduce(ev(typ, `{}`)); err != nil || st != nil {
 			t.Errorf("%s: got %v, %v", typ, st, err)
 		}
@@ -116,5 +117,102 @@ func TestListingCreatedAttachesItsCapture(t *testing.T) {
 	st, err := Reduce(ev("listing.created", body+`,"capture_id":"`+id+`"}`))
 	if err != nil || len(st) != 2 || !strings.Contains(st[1].SQL, "'attached'") {
 		t.Fatalf("%v %v", err, st)
+	}
+}
+
+const (
+	buyerID   = "55555555-5555-4555-8555-555555555555"
+	listingID = "66666666-6666-4666-8666-666666666666"
+	sellerUID = "77777777-7777-4777-8777-777777777777"
+)
+
+func slot(listing, seller, typ string) string {
+	return `{"listing_id":"` + listing + `","seller_id":"` + seller + `","slot_type":"` + typ + `","score":0.5,"boost_applied":0,"new_listing":false}`
+}
+
+func uid(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", n) }
+
+func TestSwipeReducerCountsRightSwipesOnlyOnce(t *testing.T) {
+	mk := func(typ string) event.Event {
+		e := ev(typ, `{}`)
+		e.Actor = event.Actor{ID: buyerID, Role: "buyer"}
+		e.Subject = event.Subject{ID: listingID, Type: "listing"}
+		return e
+	}
+	right, err := Reduce(mk("swipe.right"))
+	if err != nil || len(right) != 3 || !strings.Contains(right[0].SQL, "NOT EXISTS") || !strings.Contains(right[0].SQL, "right_swipes + 1") {
+		t.Fatalf("right swipe: %v %d", err, len(right))
+	}
+	for _, typ := range []string{"swipe.left", "swipe.up", "swipe.down"} {
+		st, err := Reduce(mk(typ))
+		if err != nil || len(st) != 2 {
+			t.Fatalf("%s: %v %d (only a right swipe touches the counter)", typ, err, len(st))
+		}
+		for _, s := range st {
+			if strings.Contains(s.SQL, "right_swipes") {
+				t.Fatalf("%s must not change right_swipes", typ)
+			}
+		}
+	}
+	bad := mk("swipe.right")
+	bad.Actor.ID = "nope"
+	if _, err := Reduce(bad); err == nil {
+		t.Fatal("swipe by a non-uuid actor accepted")
+	}
+}
+
+func TestDeckAssembledReducerValidation(t *testing.T) {
+	mk := func(payload string) event.Event {
+		e := ev("deck.assembled", payload)
+		e.Actor = event.Actor{ID: buyerID, Role: "buyer"}
+		e.Subject = event.Subject{ID: uid(1), Type: "deck"}
+		return e
+	}
+	var ten, thirteen []string
+	for i := 0; i < 13; i++ {
+		s := slot(uid(100+i), sellerUID, "global")
+		thirteen = append(thirteen, s)
+		if i < 10 {
+			ten = append(ten, s)
+		}
+	}
+	st, err := Reduce(mk(`{"slots":[` + strings.Join(ten, ",") + `]}`))
+	if err != nil || len(st) != 20 {
+		t.Fatalf("a 10-card deck is one audit row and one impression per card: %v %d", err, len(st))
+	}
+	if !strings.Contains(st[0].SQL, "deck_audit") || !strings.Contains(st[1].SQL, "impressions + 1") {
+		t.Fatalf("statements: %q / %q", st[0].SQL, st[1].SQL)
+	}
+	for name, payload := range map[string]string{
+		"no slots":           `{"slots":[]}`,
+		"missing slots":      `{}`,
+		"too many slots":     `{"slots":[` + strings.Join(thirteen, ",") + `]}`,
+		"duplicate card":     `{"slots":[` + slot(uid(5), sellerUID, "global") + `,` + slot(uid(5), sellerUID, "organic") + `]}`,
+		"bad slot type":      `{"slots":[` + slot(uid(6), sellerUID, "sponsored") + `]}`,
+		"bad listing id":     `{"slots":[` + slot("nope", sellerUID, "global") + `]}`,
+		"bad seller id":      `{"slots":[` + slot(uid(7), "nope", "global") + `]}`,
+		"score not a number": `{"slots":[{"listing_id":"` + uid(8) + `","seller_id":"` + sellerUID + `","slot_type":"global","score":"high"}]}`,
+	} {
+		if _, err := Reduce(mk(payload)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	e := mk(`{"slots":[` + slot(uid(9), sellerUID, "global") + `]}`)
+	e.Actor.ID = "nope"
+	if _, err := Reduce(e); err == nil {
+		t.Error("deck by a non-uuid buyer accepted")
+	}
+}
+
+func TestBuyerRadiusIsLimitedToTheAllowedChoices(t *testing.T) {
+	for _, r := range []int{500, 1000, 2000, 5000, 10000} {
+		if _, err := Reduce(ev("user.updated", fmt.Sprintf(`{"radius_m":%d}`, r))); err != nil {
+			t.Errorf("%d rejected: %v", r, err)
+		}
+	}
+	for _, r := range []int{0, 1, 499, 3000, 10001, -2000} {
+		if _, err := Reduce(ev("user.updated", fmt.Sprintf(`{"radius_m":%d}`, r))); err == nil {
+			t.Errorf("%d accepted", r)
+		}
 	}
 }

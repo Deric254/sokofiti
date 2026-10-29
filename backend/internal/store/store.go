@@ -51,6 +51,9 @@ func (s *Store) Migrate(ctx context.Context, files fs.FS) error {
 			return err
 		}
 		if _, err := s.DB.ExecContext(ctx, string(b)); err != nil {
+			if strings.Contains(err.Error(), "geography") && strings.Contains(err.Error(), "does not exist") {
+				return fmt.Errorf("migration %s: PostGIS is required (run CREATE EXTENSION postgis; CockroachDB needs nothing): %w", n, err)
+			}
 			return fmt.Errorf("migration %s: %w", n, err)
 		}
 	}

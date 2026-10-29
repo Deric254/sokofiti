@@ -28,11 +28,19 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, p principal) 
 	var in struct {
 		DisplayName   *string   `json:"display_name"`
 		ConsumerNeeds *[]string `json:"consumer_needs"`
+		RadiusM       *int      `json:"radius_m"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
 	payload := map[string]any{}
+	if in.RadiusM != nil {
+		if !materialize.BuyerRadii[*in.RadiusM] {
+			badRequest(w, "radius_m must be 500, 1000, 2000, 5000 or 10000")
+			return
+		}
+		payload["radius_m"] = *in.RadiusM
+	}
 	if in.DisplayName != nil {
 		name, ok := cleanText(*in.DisplayName, 80)
 		if !ok {

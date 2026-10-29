@@ -69,6 +69,17 @@ Full rules, lifecycle and money model: [LISTINGS.md](LISTINGS.md).
 | `GET /v1/sellers/me/listings` | `?status=live\|draft\|sold\|expired\|flagged&limit=1-50&cursor=` → `{listings, next_cursor}` |
 | `GET /v1/listings/{id}/image` | public (no login), live listings only |
 
+## Buyer deck 🔒
+
+Full rules, privacy and performance: [DECK.md](DECK.md).
+
+| Method & path | Notes |
+|---|---|
+| `GET /v1/deck?lat=&lng=&radius=&cursor=` | `radius` 500/1000/2000/5000/10000 (default: the buyer's saved `radius_m`) -> `{deck_id, cards[], next_cursor}`; `X-Cache: hit` when served from the 60 s cache |
+| `POST /v1/swipe` | `{listing_id, action: right\|left\|up\|down, deck_id?}` -> `202` |
+| `GET /v1/me/interested` | live listings swiped right, newest first |
+| `PATCH /v1/users/me` | now also accepts `radius_m` |
+
 ## Health
 
 `GET /healthz` (liveness) · `GET /readyz` (database + Redis).
