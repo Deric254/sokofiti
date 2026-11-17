@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dericbi/sokofiti/backend/internal/event"
 )
@@ -69,6 +70,10 @@ func reduce(e event.Event) ([]Stmt, error) {
 				is_premium = false, premium_expires_at = NULL, deleted_at = $2, updated_at = $2 WHERE id = $1`,
 				[]any{e.Subject.ID, e.Timestamp}},
 			{`DELETE FROM consents WHERE user_id = $1`, []any{e.Subject.ID}},
+			// a deleted account leaves no behavioural trail: searches and swipes go, the deck audit is anonymised
+			{`DELETE FROM search_log WHERE user_id = $1`, []any{e.Subject.ID}},
+			{`DELETE FROM swipes WHERE buyer_id = $1`, []any{e.Subject.ID}},
+			{`UPDATE deck_audit SET buyer_id = '00000000-0000-0000-0000-000000000000' WHERE buyer_id = $1`, []any{e.Subject.ID}},
 		}, nil
 	case "consent.granted":
 		return consent(e, true)
@@ -76,6 +81,8 @@ func reduce(e event.Event) ([]Stmt, error) {
 		return consent(e, false)
 	case "seller.updated":
 		return sellerUpdated(e)
+	case "search.executed":
+		return searchExecuted(e)
 	case "swipe.right", "swipe.left", "swipe.up", "swipe.down":
 		return swiped(e)
 	case "deck.assembled":
@@ -604,4 +611,48 @@ func deckAssembled(e event.Event) ([]Stmt, error) {
 			Stmt{`UPDATE listings SET impressions = impressions + 1 WHERE id = $1`, []any{sl.Listing}})
 	}
 	return stmts, nil
+}
+
+var cellRe = regexp.MustCompile(`^-?[0-9]{1,2}\.[0-9]{2},-?[0-9]{1,3}\.[0-9]{2}$`)
+
+// SearchSources are how a search was answered.
+var SearchSources = map[string]bool{"vector": true, "fts": true, "none": true}
+
+// searchExecuted records one search. The query text is bounded and the location, if any, must already
+// be a coarse (2-decimal, ~1 km) cell: the log never holds a precise position.
+func searchExecuted(e event.Event) ([]Stmt, error) {
+	var p struct {
+		Query       string          `json:"query"`
+		Parsed      json.RawMessage `json:"parsed"`
+		ResultCount int             `json:"result_count"`
+		Source      string          `json:"source"`
+		LatencyMs   int             `json:"latency_ms"`
+		Cell        string          `json:"cell"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	q := strings.TrimSpace(p.Query)
+	switch {
+	case !validUUID(e.Actor.ID) || !validUUID(e.Subject.ID):
+		return nil, fmt.Errorf("search.executed: actor and subject must be uuids")
+	case q == "" || utf8.RuneCountInString(q) > 200:
+		return nil, fmt.Errorf("search.executed: query must be 1..200 characters")
+	case !SearchSources[p.Source]:
+		return nil, fmt.Errorf("search.executed: invalid source %q", p.Source)
+	case p.ResultCount < 0 || p.LatencyMs < 0:
+		return nil, fmt.Errorf("search.executed: negative count or latency")
+	case p.Cell != "" && !cellRe.MatchString(p.Cell):
+		return nil, fmt.Errorf("search.executed: cell must be a 2-decimal coordinate pair")
+	}
+	parsed := "{}"
+	if len(p.Parsed) > 0 && string(p.Parsed) != "null" {
+		if p.Parsed[0] != '{' {
+			return nil, fmt.Errorf("search.executed: parsed must be an object")
+		}
+		parsed = string(p.Parsed)
+	}
+	return []Stmt{{`INSERT INTO search_log (id, user_id, query, parsed, result_count, source, latency_ms, cell, at)
+		VALUES ($1, $2, $3, $4::JSONB, $5, $6, $7, NULLIF($8, ''), $9) ON CONFLICT (id) DO NOTHING`,
+		[]any{e.Subject.ID, e.Actor.ID, q, parsed, p.ResultCount, p.Source, p.LatencyMs, p.Cell, e.Timestamp}}}, nil
 }

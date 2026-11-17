@@ -68,7 +68,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if _, err := st.DB.Exec(`DROP TABLE IF EXISTS events_applied, users, sellers, listings, consents, consent_log, captures, swipes, deck_audit CASCADE`); err != nil {
+	if _, err := st.DB.Exec(`DROP TABLE IF EXISTS events_applied, users, sellers, listings, consents, consent_log, captures, swipes, deck_audit, search_log CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Migrate(ctx, migrations.FS); err != nil {

@@ -64,7 +64,7 @@ func TestReduceRejectsBadPayloads(t *testing.T) {
 }
 
 func TestReduceIgnoresStatelessTypes(t *testing.T) {
-	for _, typ := range []string{"search.executed", "payment.completed", "claim.page_viewed", "boost.purchased"} {
+	for _, typ := range []string{"payment.completed", "claim.page_viewed", "boost.purchased", "wallet.topup"} {
 		if st, err := Reduce(ev(typ, `{}`)); err != nil || st != nil {
 			t.Errorf("%s: got %v, %v", typ, st, err)
 		}
@@ -213,6 +213,58 @@ func TestBuyerRadiusIsLimitedToTheAllowedChoices(t *testing.T) {
 	for _, r := range []int{0, 1, 499, 3000, 10001, -2000} {
 		if _, err := Reduce(ev("user.updated", fmt.Sprintf(`{"radius_m":%d}`, r))); err == nil {
 			t.Errorf("%d accepted", r)
+		}
+	}
+}
+
+func TestSearchExecutedReducer(t *testing.T) {
+	mk := func(payload string) event.Event {
+		e := ev("search.executed", payload)
+		e.Actor = event.Actor{ID: buyerID, Role: "buyer"}
+		e.Subject = event.Subject{ID: uid(1), Type: "search"}
+		return e
+	}
+	good := `{"query":"samsung tv","parsed":{"category":"Electronics"},"result_count":4,"source":"vector","latency_ms":23,"cell":"-1.22,36.89"}`
+	st, err := Reduce(mk(good))
+	if err != nil || len(st) != 1 || !strings.Contains(st[0].SQL, "search_log") {
+		t.Fatalf("%v %v", err, st)
+	}
+	for name, payload := range map[string]string{
+		"empty query":          `{"query":"  ","result_count":0,"source":"none","latency_ms":1}`,
+		"query too long":       `{"query":"` + strings.Repeat("a", 201) + `","result_count":0,"source":"none","latency_ms":1}`,
+		"unknown source":       `{"query":"tv","result_count":0,"source":"magic","latency_ms":1}`,
+		"negative count":       `{"query":"tv","result_count":-1,"source":"none","latency_ms":1}`,
+		"negative latency":     `{"query":"tv","result_count":0,"source":"none","latency_ms":-5}`,
+		"precise location":     `{"query":"tv","result_count":0,"source":"none","latency_ms":1,"cell":"-1.21861,36.88562"}`,
+		"location injection":   `{"query":"tv","result_count":0,"source":"none","latency_ms":1,"cell":"1.00,2.00; DROP"}`,
+		"parsed not an object": `{"query":"tv","result_count":0,"source":"none","latency_ms":1,"parsed":[1]}`,
+	} {
+		if _, err := Reduce(mk(payload)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	bad := mk(good)
+	bad.Actor.ID = "nope"
+	if _, err := Reduce(bad); err == nil {
+		t.Error("search by a non-uuid user accepted")
+	}
+	if st, err := Reduce(mk(`{"query":"tv","result_count":0,"source":"none","latency_ms":0}`)); err != nil || len(st) != 1 {
+		t.Errorf("a search without parsed attributes or a location is valid: %v", err)
+	}
+}
+
+func TestDeletingAUserRemovesTheirBehaviouralTrail(t *testing.T) {
+	st, err := Reduce(ev("user.deleted", `{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all strings.Builder
+	for _, s := range st {
+		all.WriteString(s.SQL + "\n")
+	}
+	for _, want := range []string{"DELETE FROM search_log", "DELETE FROM swipes", "UPDATE deck_audit SET buyer_id = '00000000-0000-0000-0000-000000000000'", "DELETE FROM consents"} {
+		if !strings.Contains(all.String(), want) {
+			t.Errorf("account deletion does not run: %s", want)
 		}
 	}
 }
