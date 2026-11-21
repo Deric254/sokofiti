@@ -31,7 +31,7 @@ var Types = set(
 	"search.executed",
 	"intent.request_deal", "intent.whatsapp_click", "intent.directions_click",
 	"discount.unlocked",
-	"payment.initiated", "payment.completed", "payment.failed",
+	"payment.initiated", "payment.completed", "payment.failed", "payment.unmatched",
 	"wallet.topup", "wallet.lock", "wallet.capture", "wallet.release",
 	"consent.granted", "consent.revoked",
 	"claim.page_viewed", "claim.completed",

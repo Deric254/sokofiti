@@ -120,7 +120,8 @@ func TestCaptureHappyPath(t *testing.T) {
 	r := h.upload(access, s)
 	h.wantStatus(r, 201, "upload")
 	id := dig(r.Body, "capture", "id").(string)
-	if dig(r.Body, "capture", "status") != "accepted" || dig(r.Body, "capture", "width") != float64(800) {
+	// the verifier runs concurrently, so the capture may already be verified by the time the response is built
+	if st := dig(r.Body, "capture", "status"); (st != "accepted" && st != "verified") || dig(r.Body, "capture", "width") != float64(800) {
 		t.Fatalf("capture: %v", r.Body)
 	}
 

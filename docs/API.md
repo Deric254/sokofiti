@@ -80,6 +80,41 @@ Full rules, privacy and performance: [DECK.md](DECK.md).
 | `GET /v1/me/interested` | live listings swiped right, newest first |
 | `PATCH /v1/users/me` | now also accepts `radius_m` |
 
+## Wallet and payments 🔒
+
+Money model, rules and the internal hold operations: [WALLET.md](WALLET.md). M-Pesa flow, callback security and setup: [MPESA_INTEGRATION.md](MPESA_INTEGRATION.md). All need a registered shop (404 otherwise) unless noted.
+
+| Method & path | Notes |
+|---|---|
+| `GET /v1/wallet/balance` | `{available_cents, locked_cents}` |
+| `GET /v1/wallet/ledger` | `?reason=topup\|lock\|capture\|release&limit=1-100&cursor=` -> `{entries[{id, reason, available_delta_cents, locked_delta_cents, ref?, at}], next_cursor?}`, newest first |
+| `POST /v1/wallet/topup` | `{amount_cents (KES 10-150,000, whole shillings), phone?}` -> 202 `{payment_id, status: "pending", message}`. 409 `payment_in_progress`, 429, 503 `payments_unavailable` / `payments_busy`, 502 `payment_not_started` |
+| `POST /v1/sellers/me/activate` | `{phone?}` -> 202 as above, for the activation fee; 409 already active, 403 suspended |
+| `GET /v1/payments/{id}` | `{payment: {id, purpose, amount_cents, status, failure_reason?, created_at}}`; 404 unless it is yours |
+| `POST /v1/payments/mpesa/callback/{secret}` | Safaricom's STK result. Not for clients; 404 without the secret |
+| `POST /v1/wallet/lock`, `/capture`, `/release` | **internal**, header `X-Internal-Token`; 404 without it. Lock `{seller_id, ref?, amount_cents?}` -> 201 / 200 (same ref) `{lock, wallet}`, 402 `insufficient_funds`. Capture / release `{lock_id}` -> 200, 409 if already settled the other way |
+
+## Discount 🔒
+
+Full behaviour and where consent is enforced: [DISCOUNT.md](DISCOUNT.md). Every buyer-facing listing and card carries `discount: {percent, unlocked, member_price_cents?, saved_cents?}`.
+
+| Method & path | Notes |
+|---|---|
+| `POST /v1/discount/unlock` | `{listing_id, email, age_bracket, gender?, consumer_needs?, consent}` -> `{discount: {listing_id, unlocked, percent, price_cents, member_price_cents, saved_cents}}`. First time needs email, age bracket and `consent: true`; afterwards `{listing_id}` alone. 400 invalid form / own listing, 404 not live, 429 over 30 a minute |
+| `POST /v1/users/me/consent` | `discount_unlock` can only be withdrawn here (`granted: false`), which erases what the gate collected and relocks every listing |
+
+## Search 🔒
+
+Full behaviour, configuration and limits: [SEARCH.md](SEARCH.md).
+
+| Method & path | Notes |
+|---|---|
+| `POST /v1/search` | `{query: 2-200 chars, lat, lng, radius?: 500\|1000\|2000\|5000\|10000}` -> `{search_id, source: vector\|fts\|none, results[] (deck card shape, up to 20), parsed?, suggestions? (only when there are no results)}`; 30 a minute per buyer |
+| `GET /v1/search/suggestions?q=` | category names and queries at least 3 different buyers made; `{suggestions[]}`, empty for fewer than 2 characters |
+| `GET /v1/search/history?limit=1-50` | the buyer's own recent distinct queries, newest first: `{history:[{query, at}]}` |
+| `GET /v1/listings/{id}/similar` | live listings similar in meaning, within 2 km: `{listings[]}`; 404 unless the listing is live |
+| `GET /v1/listings/{id}/also-viewed` | live listings at least 2 buyers also showed interest in, within 5 km: `{listings[]}` |
+
 ## Health
 
 `GET /healthz` (liveness) · `GET /readyz` (database + Redis).

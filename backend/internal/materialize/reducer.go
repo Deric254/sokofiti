@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/mail"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -66,15 +68,32 @@ func reduce(e event.Event) ([]Stmt, error) {
 		return userUpdated(e)
 	case "user.deleted":
 		return []Stmt{
-			{`UPDATE users SET phone_e164 = NULL, display_name = NULL, consumer_needs = '[]',
+			{`UPDATE users SET phone_e164 = NULL, display_name = NULL, consumer_needs = '[]', email = NULL, age_bracket = NULL, gender = NULL,
 				is_premium = false, premium_expires_at = NULL, deleted_at = $2, updated_at = $2 WHERE id = $1`,
 				[]any{e.Subject.ID, e.Timestamp}},
 			{`DELETE FROM consents WHERE user_id = $1`, []any{e.Subject.ID}},
+			{`DELETE FROM discount_unlocks WHERE user_id = $1`, []any{e.Subject.ID}},
 			// a deleted account leaves no behavioural trail: searches and swipes go, the deck audit is anonymised
 			{`DELETE FROM search_log WHERE user_id = $1`, []any{e.Subject.ID}},
 			{`DELETE FROM swipes WHERE buyer_id = $1`, []any{e.Subject.ID}},
 			{`UPDATE deck_audit SET buyer_id = '00000000-0000-0000-0000-000000000000' WHERE buyer_id = $1`, []any{e.Subject.ID}},
 		}, nil
+	case "discount.unlocked":
+		return discountUnlocked(e)
+	case "payment.initiated":
+		return paymentInitiated(e)
+	case "payment.completed":
+		return paymentCompleted(e)
+	case "payment.failed":
+		return paymentFailed(e)
+	case "payment.unmatched":
+		return paymentUnmatched(e)
+	case "wallet.lock":
+		return walletLock(e)
+	case "wallet.capture":
+		return walletSettle(e, "capture")
+	case "wallet.release":
+		return walletSettle(e, "release")
 	case "consent.granted":
 		return consent(e, true)
 	case "consent.revoked":
@@ -236,13 +255,125 @@ func consent(e event.Event, granted bool) ([]Stmt, error) {
 	if p.Purpose == "terms" && !granted {
 		return nil, fmt.Errorf("%s: terms acceptance cannot be revoked", e.Type)
 	}
+	stmts := consentStmts(e, p.Purpose, p.Version, granted)
+	if p.Purpose == "discount_unlock" && !granted {
+		// Withdrawing consent withdraws what it paid for: the data the gate captured and every unlock.
+		// Guarded on the consent row so a revoke that arrives after a newer grant cannot erase the new data.
+		stmts = append(stmts,
+			Stmt{`UPDATE users SET email = NULL, age_bracket = NULL, gender = NULL, consumer_needs = '[]', updated_at = $2
+				WHERE id = $1 AND ` + consentNotGranted, []any{e.Subject.ID, e.Timestamp}},
+			Stmt{`DELETE FROM discount_unlocks WHERE user_id = $1 AND ` + consentNotGranted, []any{e.Subject.ID}})
+	}
+	return stmts, nil
+}
+
+// consentStmts records one consent decision: an audit row (with the event's signature as evidence) and
+// the current state per purpose. A decision older than the current state never overwrites it.
+func consentStmts(e event.Event, purpose, version string, granted bool) []Stmt {
 	return []Stmt{
-		{`INSERT INTO consent_log (event_id, user_id, purpose, version, granted, at) VALUES ($1, $2, $3, $4, $5, $6)
-			ON CONFLICT (event_id) DO NOTHING`, []any{e.ID, e.Subject.ID, p.Purpose, p.Version, granted, e.Timestamp}},
+		{`INSERT INTO consent_log (event_id, user_id, purpose, version, granted, at, signature) VALUES ($1, $2, $3, $4, $5, $6, $7)
+			ON CONFLICT (event_id) DO NOTHING`, []any{e.ID, e.Subject.ID, purpose, version, granted, e.Timestamp, e.Signature}},
 		{`INSERT INTO consents (user_id, purpose, granted, updated_at) VALUES ($1, $2, $3, $4)
 			ON CONFLICT (user_id, purpose) DO UPDATE SET granted = EXCLUDED.granted, updated_at = EXCLUDED.updated_at
-			WHERE consents.updated_at <= EXCLUDED.updated_at`, []any{e.Subject.ID, p.Purpose, granted, e.Timestamp}},
-	}, nil
+			WHERE consents.updated_at <= EXCLUDED.updated_at`, []any{e.Subject.ID, purpose, granted, e.Timestamp}},
+	}
+}
+
+// Conditions on the discount_unlock consent of the user bound as $1. Every statement that stores or
+// reveals what the discount gate collects carries one, so the database refuses it without consent
+// whatever order events arrive or are replayed in.
+const (
+	consentGranted    = `EXISTS (SELECT 1 FROM consents c WHERE c.user_id = $1 AND c.purpose = 'discount_unlock' AND c.granted)`
+	consentNotGranted = `EXISTS (SELECT 1 FROM consents c WHERE c.user_id = $1 AND c.purpose = 'discount_unlock' AND NOT c.granted)`
+)
+
+// What the discount gate accepts (spec 3.3).
+var (
+	AgeBrackets = map[string]bool{"18-24": true, "25-34": true, "35-44": true, "45-54": true, "55+": true}
+	Genders     = map[string]bool{"male": true, "female": true, "prefer_not_to_say": true}
+	// NeedCategories are the "high-frequency needs" a buyer can pick, in display order.
+	NeedCategories = []string{"Electronics", "Fashion", "Home", "Food", "Agriculture", "Services", "Vehicles", "Other"}
+)
+
+// ValidEmail accepts a single plain address (no display name, no comments), at most 254 characters,
+// with a dotted domain.
+func ValidEmail(s string) bool {
+	if len(s) > 254 || strings.ContainsAny(s, " \t\r\n<>(),;:\"") {
+		return false
+	}
+	a, err := mail.ParseAddress(s)
+	if err != nil || a.Address != s {
+		return false
+	}
+	at := strings.LastIndex(s, "@")
+	local, domain := s[:at], s[at+1:]
+	return len(local) <= 64 && strings.Contains(domain, ".") && !strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".") && !strings.Contains(domain, "..")
+}
+
+// discountUnlocked applies a buyer unlocking a listing's member price. When the event carries the
+// consent block (the first unlock) the consent is recorded in the same transaction, before the
+// statements that depend on it.
+func discountUnlocked(e event.Event) ([]Stmt, error) {
+	var p struct {
+		ListingID         string `json:"listing_id"`
+		BasePriceCents    int64  `json:"base_price_cents"`
+		DisplayPriceCents int64  `json:"display_price_cents"`
+		SavedCents        int64  `json:"saved_cents"`
+		Profile           *struct {
+			Email         string    `json:"email"`
+			AgeBracket    string    `json:"age_bracket"`
+			Gender        *string   `json:"gender"`
+			ConsumerNeeds *[]string `json:"consumer_needs"`
+		} `json:"profile"`
+		Consent *struct {
+			Version string `json:"version"`
+		} `json:"consent"`
+	}
+	if err := decode(e, &p); err != nil {
+		return nil, err
+	}
+	switch {
+	case !validUUID(e.Subject.ID) || e.Subject.Type != "user":
+		return nil, fmt.Errorf("discount.unlocked: subject must be the user")
+	case !validUUID(p.ListingID):
+		return nil, fmt.Errorf("discount.unlocked: listing_id must be a uuid")
+	case p.BasePriceCents <= 0 || p.DisplayPriceCents < p.BasePriceCents || p.SavedCents != p.DisplayPriceCents-p.BasePriceCents:
+		return nil, fmt.Errorf("discount.unlocked: inconsistent prices")
+	}
+	var stmts []Stmt
+	if p.Consent != nil {
+		stmts = append(stmts, consentStmts(e, "discount_unlock", p.Consent.Version, true)...)
+	}
+	if pr := p.Profile; pr != nil {
+		switch {
+		case !ValidEmail(pr.Email):
+			return nil, fmt.Errorf("discount.unlocked: invalid email")
+		case !AgeBrackets[pr.AgeBracket]:
+			return nil, fmt.Errorf("discount.unlocked: invalid age_bracket")
+		case pr.Gender != nil && !Genders[*pr.Gender]:
+			return nil, fmt.Errorf("discount.unlocked: invalid gender")
+		}
+		needs := ""
+		if pr.ConsumerNeeds != nil {
+			seen := map[string]bool{}
+			for _, n := range *pr.ConsumerNeeds {
+				if !slices.Contains(NeedCategories, n) || seen[n] {
+					return nil, fmt.Errorf("discount.unlocked: consumer_needs must be distinct entries of %v", NeedCategories)
+				}
+				seen[n] = true
+			}
+			b, _ := json.Marshal(*pr.ConsumerNeeds)
+			needs = string(b)
+		}
+		stmts = append(stmts, Stmt{`UPDATE users SET email = $2, age_bracket = $3, gender = $4,
+				consumer_needs = COALESCE(NULLIF($5, '')::JSONB, consumer_needs), updated_at = $6
+			WHERE id = $1 AND deleted_at IS NULL AND ` + consentGranted,
+			[]any{e.Subject.ID, pr.Email, pr.AgeBracket, pr.Gender, needs, e.Timestamp}})
+	}
+	return append(stmts, Stmt{`INSERT INTO discount_unlocks (user_id, listing_id, event_id, at)
+			SELECT $1, l.id, $3, $4 FROM listings l
+			WHERE l.id = $2 AND EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL) AND ` + consentGranted + `
+			ON CONFLICT (user_id, listing_id) DO NOTHING`, []any{e.Subject.ID, p.ListingID, e.ID, e.Timestamp}}), nil
 }
 
 var (

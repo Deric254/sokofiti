@@ -1,4 +1,6 @@
-// Command scheduler runs periodic platform jobs. Today: expiring listings whose term has ended.
+// Command scheduler runs periodic platform jobs: expiring listings whose term has ended and keeping
+// listing embeddings current for semantic search, and the wallet jobs (payment reconciliation, releasing
+// unclaimed lead-fee holds, the ledger invariant check).
 // Safe to run several replicas.
 package main
 
@@ -13,9 +15,13 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/dericbi/sokofiti/backend/internal/config"
+	"github.com/dericbi/sokofiti/backend/internal/embed"
 	"github.com/dericbi/sokofiti/backend/internal/emit"
+	"github.com/dericbi/sokofiti/backend/internal/indexer"
 	"github.com/dericbi/sokofiti/backend/internal/lifecycle"
+	"github.com/dericbi/sokofiti/backend/internal/mpesa"
 	"github.com/dericbi/sokofiti/backend/internal/store"
+	"github.com/dericbi/sokofiti/backend/internal/wallet"
 	"github.com/dericbi/sokofiti/backend/migrations"
 )
 
@@ -53,15 +59,45 @@ func main() {
 	rdb := redis.NewClient(opt)
 	defer rdb.Close()
 
-	svc := &lifecycle.Service{
-		State: st,
-		Emitter: &emit.Emitter{URL: env["INGEST_URL"], Key: ed25519.PrivateKey(key), KeyID: config.Default("SIGNING_KEY_ID", "dev"),
-			Client: &http.Client{Timeout: 4 * time.Second}, Now: time.Now},
-		Claim: func(ctx context.Context, k string, ttl time.Duration) (bool, error) {
-			return rdb.SetNX(ctx, "claim:"+k, 1, ttl).Result()
-		},
-		Log: log, Now: time.Now,
+	if chain, err := embed.FromEnv(os.Getenv, log, time.Now, &http.Client{Timeout: 20 * time.Second}); err != nil {
+		die("embedding config", err)
+	} else if chain != nil {
+		every, err := time.ParseDuration(config.Default("EMBED_INTERVAL", "30s"))
+		if err != nil || every < time.Second {
+			die("config: EMBED_INTERVAL must be a duration of at least 1s", os.ErrInvalid)
+		}
+		go (&indexer.Service{State: st, Embedder: chain, Log: log}).Run(ctx, every)
+		log.Info("embedding indexer running", "model", chain.Model(), "interval", every.String())
+	} else {
+		log.Warn("EMBED_PROVIDERS unset: listings are not embedded; search uses text matching only")
 	}
+
+	emitter := &emit.Emitter{URL: env["INGEST_URL"], Key: ed25519.PrivateKey(key), KeyID: config.Default("SIGNING_KEY_ID", "dev"),
+		Client: &http.Client{Timeout: 4 * time.Second}, Now: time.Now}
+	claim := func(ctx context.Context, k string, ttl time.Duration) (bool, error) {
+		return rdb.SetNX(ctx, "claim:"+k, 1, ttl).Result()
+	}
+	svc := &lifecycle.Service{State: st, Emitter: emitter, Claim: claim, Log: log, Now: time.Now}
+
+	// Without M-Pesa credentials payments are not reconciled; holds and the ledger check still run.
+	var gateway wallet.Gateway
+	if daraja, _, err := mpesa.FromEnv(os.Getenv, &http.Client{Timeout: 12 * time.Second}, time.Now); err != nil {
+		die("m-pesa config", err)
+	} else if daraja != nil {
+		gateway = daraja
+	} else {
+		log.Warn("MPESA_* unset: pending payments are not reconciled")
+	}
+	releaseEvery, err := time.ParseDuration(config.Default("WALLET_RELEASE_INTERVAL", "5m"))
+	if err != nil || releaseEvery < time.Second {
+		die("config: WALLET_RELEASE_INTERVAL must be a duration of at least 1s", os.ErrInvalid)
+	}
+	hourlyEvery, err := time.ParseDuration(config.Default("WALLET_HOURLY_INTERVAL", "1h"))
+	if err != nil || hourlyEvery < time.Minute {
+		die("config: WALLET_HOURLY_INTERVAL must be a duration of at least 1m", os.ErrInvalid)
+	}
+	go (&wallet.Service{State: st, Gateway: gateway, Emitter: emitter, Claim: claim, Log: log, Now: time.Now,
+		QueryGap: 1100 * time.Millisecond}).Run(ctx, releaseEvery, hourlyEvery)
 	go func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })

@@ -4,12 +4,6 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     services:
-      postgres:
-        image: postgis/postgis:16-3.4
-        env: { POSTGRES_PASSWORD: soko, POSTGRES_DB: sokofiti_test }
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready" --health-interval 5s --health-timeout 3s --health-retries 10
       redis:
         image: redis:7
         ports: ["6379:6379"]
@@ -17,6 +11,16 @@ jobs:
     defaults: { run: { working-directory: backend } }
     steps:
       - uses: actions/checkout@v4
+      # No single Postgres image ships PostGIS (migration 0006) and pgvector (0007), so install both from apt.
+      - name: PostgreSQL 16 with PostGIS, pgvector and pg_trgm
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-16-postgis-3 postgresql-16-pgvector
+          sudo service postgresql start
+          until pg_isready -h localhost; do sleep 1; done
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'soko'" -c "CREATE DATABASE sokofiti_test"
+          sudo -u postgres psql -d sokofiti_test -c "CREATE EXTENSION postgis" -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_trgm"
       - uses: actions/setup-go@v5
         with: { go-version: "1.22" }
       - run: test -z "$(gofmt -l .)"
@@ -25,8 +29,8 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:soko@localhost:5432/sokofiti_test?sslmode=disable
           TEST_REDIS_URL: redis://localhost:6379/0
-      # latency budgets (deck at 20,000 listings) are asserted without the race detector, which distorts timings
-      - run: go test -p 1 -count=1 -run 'DeckAtScale' ./internal/api
+      # latency budgets (deck and search at 20,000 listings) are asserted without the race detector, which distorts timings
+      - run: go test -p 1 -count=1 -run 'DeckAtScale|SearchAtScale' ./internal/api
         env:
           TEST_DATABASE_URL: postgres://postgres:soko@localhost:5432/sokofiti_test?sslmode=disable
           TEST_REDIS_URL: redis://localhost:6379/0
@@ -36,7 +40,7 @@ jobs:
     defaults: { run: { working-directory: mobile/packages/sokofiti_capture } }
     steps:
       - uses: actions/checkout@v4
-      - run: ./tool/check_no_gallery.sh
+      - run: bash ./tool/check_no_gallery.sh
       - uses: subosito/flutter-action@v2
         with: { channel: stable, cache: true }
       - run: flutter pub get

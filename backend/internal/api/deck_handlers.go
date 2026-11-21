@@ -39,6 +39,8 @@ type card struct {
 	DistanceM int            `json:"distance_m"`
 	ImageURL  string         `json:"image_url"`
 	Shop      map[string]any `json:"shop"`
+	// Discount is the buyer's member-discount view; it is attached to every response and never cached.
+	Discount *store.Discount `json:"discount,omitempty"`
 }
 
 type deckResponse struct {
@@ -96,10 +98,17 @@ func (s *Server) getDeck(w http.ResponseWriter, r *http.Request, p principal) {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%.0f|%.0f|%d|%s", p.UserID, math.Round(lat*locationRound), math.Round(lng*locationRound), radius, cursor)))
 	key := "deck:" + hex.EncodeToString(sum[:16])
 	if cached, err := s.Redis.Get(r.Context(), key).Bytes(); err == nil {
-		w.Header().Set("X-Cache", "hit")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(cached)
-		return
+		var hit deckResponse
+		if json.Unmarshal(cached, &hit) == nil {
+			if err := s.attachDiscounts(r.Context(), p.UserID, hit.Cards); err != nil {
+				s.Log.Error("deck discounts", "err", err)
+				internalErr(w)
+				return
+			}
+			w.Header().Set("X-Cache", "hit")
+			writeJSON(w, http.StatusOK, hit)
+			return
+		}
 	}
 
 	served, _ := s.Redis.SMembers(r.Context(), "served:"+p.UserID).Result() // best effort: a Redis miss only risks a repeat card
@@ -160,8 +169,13 @@ func (s *Server) getDeck(w http.ResponseWriter, r *http.Request, p principal) {
 	if err := s.Redis.SAdd(r.Context(), "served:"+p.UserID, ids...).Err(); err == nil {
 		s.Redis.Expire(r.Context(), "served:"+p.UserID, servedTTL)
 	}
-	if body, err := json.Marshal(resp); err == nil {
+	if body, err := json.Marshal(resp); err == nil { // cached without discounts: those are per-buyer and must be read fresh
 		s.Redis.Set(r.Context(), key, body, deckCacheTTL)
+	}
+	if err := s.attachDiscounts(r.Context(), p.UserID, resp.Cards); err != nil {
+		s.Log.Error("deck discounts", "err", err)
+		internalErr(w)
+		return
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -252,6 +266,11 @@ func (s *Server) interested(w http.ResponseWriter, r *http.Request, p principal)
 	views := make([]map[string]any, len(items))
 	for i, l := range items {
 		views[i] = buyerView(l)
+	}
+	if err := s.attachViewDiscounts(r.Context(), p.UserID, views); err != nil {
+		s.Log.Error("interested discounts", "err", err)
+		internalErr(w)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"listings": views})
 }

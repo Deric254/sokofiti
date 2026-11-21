@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -19,8 +21,12 @@ import (
 	"github.com/dericbi/sokofiti/backend/internal/blob"
 	"github.com/dericbi/sokofiti/backend/internal/capture"
 	"github.com/dericbi/sokofiti/backend/internal/config"
+	"github.com/dericbi/sokofiti/backend/internal/embed"
 	"github.com/dericbi/sokofiti/backend/internal/emit"
+	"github.com/dericbi/sokofiti/backend/internal/enrich"
 	"github.com/dericbi/sokofiti/backend/internal/listing"
+	"github.com/dericbi/sokofiti/backend/internal/llm"
+	"github.com/dericbi/sokofiti/backend/internal/mpesa"
 	"github.com/dericbi/sokofiti/backend/internal/sms"
 	"github.com/dericbi/sokofiti/backend/internal/store"
 	"github.com/dericbi/sokofiti/backend/migrations"
@@ -105,6 +111,44 @@ func main() {
 	if err != nil {
 		die("config", err)
 	}
+	// Search is optional per dependency: without an embedder it matches text, without an LLM it does
+	// not parse the query. Neither is fatal. (Assigned only when non-nil: a nil *Chain stored in an
+	// interface would look configured.)
+	var embedder embed.Embedder
+	if chain, err := embed.FromEnv(os.Getenv, log, time.Now, &http.Client{Timeout: 10 * time.Second}); err != nil {
+		die("embedding config", err)
+	} else if chain != nil {
+		embedder = chain
+	} else {
+		log.Warn("EMBED_PROVIDERS unset: search uses text matching only")
+	}
+	parser, err := queryParser(log, rdb, production)
+	if err != nil {
+		die("llm config", err)
+	}
+	// Payments are optional: without MPESA_* the wallet can be read but top-ups and activation answer 503.
+	var pay api.PaymentGateway
+	daraja, callbackSecret, err := mpesa.FromEnv(os.Getenv, &http.Client{Timeout: 12 * time.Second}, time.Now)
+	if err != nil {
+		die("m-pesa config", err)
+	}
+	if daraja != nil {
+		pay = daraja
+	} else {
+		log.Warn("MPESA_* unset: top-ups and shop activation are unavailable")
+	}
+	activationFee, err := kesCents("MPESA_ACTIVATION_FEE_KES", 100, 1, 10_000)
+	if err != nil {
+		die("config", err)
+	}
+	leadFee, err := kesCents("WALLET_LEAD_FEE_KES", 20, 1, 1_000)
+	if err != nil {
+		die("config", err)
+	}
+	internalToken := os.Getenv("INTERNAL_API_TOKEN")
+	if internalToken != "" && len(internalToken) < 24 {
+		die("config", errors.New("INTERNAL_API_TOKEN must be at least 24 characters"))
+	}
 	blobs := &blob.S3{Endpoint: env["S3_ENDPOINT"], Region: config.Default("S3_REGION", "us-east-1"), Bucket: env["S3_BUCKET"],
 		AccessKey: env["S3_ACCESS_KEY"], SecretKey: env["S3_SECRET_KEY"], Now: time.Now}
 	srv := &api.Server{
@@ -112,11 +156,41 @@ func main() {
 		Emitter: &emit.Emitter{URL: env["INGEST_URL"], Key: ed25519.PrivateKey(key), KeyID: config.Default("SIGNING_KEY_ID", "dev"),
 			Client: &http.Client{Timeout: 4 * time.Second}, Now: time.Now},
 		Nonces: capture.NewNonces(rdb, time.Now), Attest: verifier, Blobs: blobs, Now: time.Now, Listings: policy,
-		Log: log, TrustIPHeader: os.Getenv("TRUST_IP_HEADER"),
+		Log: log, TrustIPHeader: os.Getenv("TRUST_IP_HEADER"), Embedder: embedder, Parser: parser,
+		Pay: pay, CallbackSecret: callbackSecret, InternalToken: internalToken, ActivationFeeCents: activationFee, LeadFeeCents: leadFee,
 	}
 	if err := config.Serve(ctx, config.Default("LISTEN_ADDR", ":8082"), srv.Routes(), log); err != nil {
 		die("server", err)
 	}
+}
+
+// queryParser builds the LLM chain that turns a search request into attributes, from the same
+// LLM_* variables as the verifier (and sharing its daily caps). It returns nil when no provider is
+// usable; searches then run on the raw query.
+func queryParser(log *slog.Logger, rdb *redis.Client, production bool) (enrich.Completer, error) {
+	allowFree := !production
+	if v := os.Getenv("LLM_ALLOW_FREE"); v != "" {
+		var err error
+		if allowFree, err = strconv.ParseBool(v); err != nil {
+			return nil, errors.New("LLM_ALLOW_FREE must be true or false")
+		}
+	}
+	setup, err := llm.FromEnv(os.Getenv, allowFree, &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range setup.Skipped {
+		log.Warn("free-tier llm provider disabled (LLM_ALLOW_FREE=false)", "provider", name)
+	}
+	if len(setup.Providers) == 0 {
+		log.Warn("no usable LLM provider: searches are not parsed into attributes")
+		return nil, nil
+	}
+	chain, err := llm.NewChain(setup.Providers, &llm.RedisCaps{RDB: rdb, Limits: setup.Limits, Now: time.Now}, log, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	return chain, nil
 }
 
 // playIntegrity builds the Google verifier from PLAY_* variables. In production the app signing
@@ -161,4 +235,14 @@ func listingPolicy(production bool) (listing.Config, error) {
 		}
 	}
 	return listing.Config{Markups: markups, TTL: time.Duration(days) * 24 * time.Hour, RequireVerifiedSeller: require}, nil
+}
+
+// kesCents reads a whole-shilling amount from the environment and returns it in cents.
+func kesCents(name string, def, lo, hi int64) (int64, error) {
+	v := config.Default(name, strconv.FormatInt(def, 10))
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < lo || n > hi {
+		return 0, fmt.Errorf("%s must be a whole number of shillings between %d and %d", name, lo, hi)
+	}
+	return n * 100, nil
 }

@@ -2,7 +2,7 @@
 
 A DericBi product — a camera-verified local marketplace that turns every action into a signed, consented, geolocated demand signal.
 
-**Phase 1 · Weeks 1–6 of 16 (this repo):** the event log, its front door, the materializer that derives state from it, the public API for phone-OTP authentication, users, consent and sellers, the live-camera capture gate (nonce, EXIF/GPS/hash verification, device attestation, image storage) with its Flutter client module, the verification pipeline (screen-recapture forensics, object consistency, and LLM enrichment through a multi-provider failover chain, free providers first, paid as fallback), listings (create from a verified photo, edit, publish, sell, renew, expire, delete; seller/buyer price views; stripped public images), and the buyer deck (PostGIS radius query, the 4-organic + 6-global allocation algorithm with seller/boost caps and new-listing injection, swipes, impression counting and a full audit trail). Everything else in the v6.0 spec builds on this.
+**Phase 1 · Weeks 1–9 of 16 (this repo):** the event log, its front door, the materializer that derives state from it, the public API for phone-OTP authentication, users, consent and sellers, the live-camera capture gate (nonce, EXIF/GPS/hash verification, device attestation, image storage) with its Flutter client module, the verification pipeline (screen-recapture forensics, object consistency, and LLM enrichment through a multi-provider failover chain, free providers first, paid as fallback), listings (create from a verified photo, edit, publish, sell, renew, expire, delete; seller/buyer price views; stripped public images), and the buyer deck (PostGIS radius query, the 4-organic + 6-global allocation algorithm with seller/boost caps and new-listing injection, swipes, impression counting and a full audit trail), and search (natural-language finder: LLM query parsing, BGE embeddings with pgvector, text fallback, similar items, "also viewed"), and the member-discount gate with consent enforced in the database (email, age bracket and needs captured only with consent, erased on withdrawal), and the seller wallet with M-Pesa STK Push top-ups, the KES 100 shop activation, an append-only ledger and lead-fee holds. Everything else in the v6.0 spec builds on this.
 
 ```
  mobile/web ─▶ api (Go) ──signs & POSTs──┐        reads derived state ◀── CockroachDB
@@ -38,7 +38,7 @@ curl localhost:8081/v1/state/users/$ID -H "Authorization: Bearer $INTERNAL_API_T
 |---|---|---|
 | **api** | `localhost:8082` | public API — see [docs/API.md](docs/API.md) |
 | MinIO (capture images) | `localhost:9000` / console `9001` | bucket `sokofiti-captures`, created by `minio-init` |
-| scheduler (health) · verifier (health) · model runner | `8084` · `8083` · `8090` | Weeks 4-5 services |
+| scheduler (health) · verifier (health) · model runner | `8084` · `8083` · `8090` | Weeks 4-5 services; the scheduler also embeds listings (Week 7) and runs the wallet jobs (Week 9) |
 | ingest | `localhost:8080` | `POST /v1/events`, `/healthz`, `/readyz` |
 | materializer | `localhost:8081` | `GET /v1/state/{users,sellers,listings}/{id}` (bearer token), health |
 | CockroachDB UI | `localhost:8088` | inspect derived state |
@@ -54,6 +54,8 @@ make test      # unit tests, vet, gofmt check, -race
 TEST_DATABASE_URL='postgres://user:pw@localhost:5432/db?sslmode=disable' \
 TEST_REDIS_URL='redis://localhost:6379/0' make test      # + integration tests
 ```
+
+Plain PostgreSQL needs three extensions in the test database: `CREATE EXTENSION postgis; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` (on Ubuntu: `postgresql-16-postgis-3`, `postgresql-16-pgvector`). CockroachDB has all of them built in. CI installs them in the `backend` job.
 
 Integration tests run the real pipeline in-process (API → signed event → ingest → log → materializer → SQL) against live PostgreSQL and Redis. **The store tests `DROP` the state tables — use a throwaway database and Redis.** Packages run one at a time (`-p 1`) because they share that database.
 
@@ -108,6 +110,18 @@ A seller turns a verified photo into a listing with one call (the AI suggestion 
 
 `GET /v1/deck` deals 10 cards near the buyer: positions 1/4/7/10 organic (proximity-weighted sample), the other six the best-scoring listings in range, at most 2 per seller, boosted cards capped at 30 % and never able to outweigh proximity and recency, up to 2 brand-new listings placed ahead of sponsored ones. Buyer position is never stored; every deck is audited slot by slot; impressions and swipes are exactly-once events. At 20,000 live listings a deck takes roughly 20-270 ms to build (depending on radius and how loaded the machine is) and about 1 ms when cached; these are noisy development-sandbox figures, see [docs/DECK.md](docs/DECK.md). **Requires PostGIS on PostgreSQL.**
 
+## Search (Week 7)
+
+`POST /v1/search` takes a request in plain words, parses it into attributes (LLM), embeds it (BGE-small-en, 384-d), and ranks nearby listings by similarity x proximity x recency, with a trigram text fallback when embeddings are unavailable. Every dependency is optional and skipped, never fatal, when down. Listing vectors are derived data kept current by the scheduler. Needs PostgreSQL with `postgis`, `vector` and `pg_trgm`. Rules, configuration, spec deviations and measured latency: [docs/SEARCH.md](docs/SEARCH.md).
+
+## Member discount and consent (Week 8)
+
+Every buyer-facing listing shows a locked discount; `POST /v1/discount/unlock` takes the buyer's email, age bracket, needs and explicit consent, records the consent with the platform's signature, and reveals the member (base) price. Withdrawing consent erases the data and relocks everything on the next request, even from a cached deck. Rules, enforcement points, spec deviations and **one thing to decide before launch (the "10% off" label is 9.1% of the displayed price)**: [docs/DISCOUNT.md](docs/DISCOUNT.md).
+
+## Wallet and M-Pesa (Week 9)
+
+Sellers top up a wallet and pay the KES 100 activation fee through M-Pesa Express (STK Push). The platform sends the prompt, Safaricom reports the result to a secret callback URL, and a completed payment credits the append-only ledger (or verifies the shop) in one transaction. Lead-fee holds (lock, capture, release) can never overdraw it, one lead never holds twice, and unclaimed holds return after 24 h. A scheduler job reconciles lost callbacks and checks hourly that balances equal the ledger. Rules and setup: [docs/WALLET.md](docs/WALLET.md), [docs/MPESA_INTEGRATION.md](docs/MPESA_INTEGRATION.md). **No live Daraja call has been made; run a sandbox top-up before relying on it.**
+
 ## Layout
 
 ```
@@ -118,11 +132,12 @@ infra/     Pulumi (Week 16)              docs/  API docs and runbooks
 
 ## Verified vs. not yet verified
 
-**Verified in development (Go backend):** all tests pass under `-race` (17 packages, repeated runs), against PostgreSQL 16 and Redis 7, 83.5% statement coverage (86-100% on the rule-heavy packages: `listing`, `enrich`, `deck`, `vision`, `imaging`, `llm`, `verify`, `capture`, `attest`, `auth`, `store`; the Kafka adapter in `bus` and the timer loops are not covered). **Mutation testing:** across Weeks 3-6 about 110 deliberate breakages of security, pricing, lifecycle, geo and allocation rules were each run against the suite. Every one is now caught; about a dozen initially survived, and each survivor exposed either a missing test (served-set expiry, out-of-order swipes, the new-listing boundary, page limits) or redundant code, which was fixed. Method notes that matter: the runs refuse to start without a passing baseline, ignore failures caused by infrastructure (the sandbox's database dies periodically), run one at a time under a lock, and verify the source tree is byte-identical afterwards. Other highlights: the S3 signer reproduces AWS's published SigV4 vector; attestation vectors were computed independently in Python; the Go client, the Python model runner and **real ONNX Runtime agree to 5 decimal places** (`make test-models`); the full path API -> signed event -> log -> materializer + verifier -> database -> API runs in-process, including provider outages, an hour of retries, redelivery, a corrupt-image capture, racing requests, and a 20,000-listing deck. Measuring at that scale found real defects that functional tests had not (a nil-slice bug that made a query silently return nothing, and an exact-distance sort that cost 720 ms). The `api` and `verifier` binaries refuse unsafe configuration.
+**Verified in development (Go backend):** all tests pass under `-race` (22 packages), against PostgreSQL 16 and Redis 7, 83.5% statement coverage (86-100% on the rule-heavy packages: `listing`, `enrich`, `deck`, `vision`, `imaging`, `llm`, `verify`, `capture`, `attest`, `auth`, `store`; the Kafka adapter in `bus` and the timer loops are not covered). **Mutation testing:** across Weeks 3-6 about 110 deliberate breakages of security, pricing, lifecycle, geo and allocation rules were each run against the suite. Every one is now caught; about a dozen initially survived, and each survivor exposed either a missing test (served-set expiry, out-of-order swipes, the new-listing boundary, page limits) or redundant code, which was fixed. Method notes that matter: the runs refuse to start without a passing baseline, ignore failures caused by infrastructure (the sandbox's database dies periodically), run one at a time under a lock, and verify the source tree is byte-identical afterwards. Other highlights: the S3 signer reproduces AWS's published SigV4 vector; attestation vectors were computed independently in Python; the Go client, the Python model runner and **real ONNX Runtime agree to 5 decimal places** (`make test-models`); the full path API -> signed event -> log -> materializer + verifier -> database -> API runs in-process, including provider outages, an hour of retries, redelivery, a corrupt-image capture, racing requests, and a 20,000-listing deck. Measuring at that scale found real defects that functional tests had not (a nil-slice bug that made a query silently return nothing, and an exact-distance sort that cost 720 ms). The `api` and `verifier` binaries refuse unsafe configuration.
 
 **Not yet exercised: please run these and report anything that fails:**
 - **CockroachDB.** Week 6 added spatial columns and GIST indexes; the SQL is written to be portable but was only ever run on PostgreSQL + PostGIS.
 - **Real LLM providers.** Every adapter is tested against fake servers that check the exact wire format each API documents, never against the live services. Provider default model names and free-tier terms are from memory and may be out of date (override them; see docs/LLM_PROVIDERS.md).
+- **Safaricom Daraja** (Week 9) and the **Hugging Face / Cloudflare embedding APIs** (Week 7): tested only against fakes of their documented shapes, never live. Run a sandbox top-up end to end first ([docs/MPESA_INTEGRATION.md](docs/MPESA_INTEGRATION.md)).
 - **Trained models.** Nothing here has seen a real photo of a screen or a real market stall. The moiré heuristic's thresholds come from synthetic data; measure its false-positive rate on real captures before trusting it.
 - **Flutter package and Kotlin snippet:** never compiled (no Flutter SDK here). Hand-reviewed; expect small fixes. A real phone is the decisive test.
 - **Play Integrity against Google, EXIF on real phones** (the ±10 s EXIF/claim tolerance may need tuning).
@@ -132,11 +147,10 @@ infra/     Pulumi (Week 16)              docs/  API docs and runbooks
 
 - Capture: the stripped public image rendition and the 100 m shop-location rule arrive with listings in Week 5; Android only (iOS App Attest later); original images (with GPS tags) are private proof artifacts and must never be served publicly.
 - A genuinely attested device photographing a screen is caught only as well as the screen detectors are; the trained classifier does not exist yet (see above).
-- Consent is recorded (terms, marketing, analytics, discount_unlock) but not yet *enforced* on data use (spec Part C5) — lands with the discount gate in Week 8.
+- Consent for the discount gate and the search-location log is enforced where the data is written and read; `marketing` is recorded but nothing uses it, events do not yet carry `consent_context`, and the buyer's email sits in the immutable event log (see [docs/DISCOUNT.md](docs/DISCOUNT.md) known gaps). Search query text itself is logged for every buyer (the position cell only with analytics consent).
 - No CORS: native apps do not need it; it will be added, allow-listed, with the web dashboards.
-- No email/password for sellers (spec S1 mentions it) and no M-Pesa Till/KES 100 activation fee: those arrive with payments (Week 9). Sellers stay `pending` until verified.
+- No email/password for sellers (spec S1 mentions it). Sellers stay `pending` until they pay the activation fee (needs M-Pesa configured).
 - The API pre-checks then emits, so two simultaneous requests could both pass; the unique indexes and a 10 s per-key throttle make the loser fail safely, never corrupt data.
-- Location is stored as `lat`/`lng` doubles; migrate to `GEOGRAPHY(POINT, 4326)` with a GiST index when the deck query is built (Week 6).
 - Ingest has no rate limiting; it is internal-only and must sit behind the API gateway, never on the public internet.
 - Single static `INTERNAL_API_TOKEN` on the read API; replace with service identity (mTLS/JWT) before multi-service rollout.
 - `events_applied` grows forever; add retention once replay windows are defined.

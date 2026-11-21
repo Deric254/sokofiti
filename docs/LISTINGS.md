@@ -49,7 +49,7 @@ Spec 1.8 describes dead-stock *suggestions* but no listing term, so this is a **
 |---|---|---|
 | `MARKUP_BY_CATEGORY` | none (all 10 %) | `Category=percent,...`, each 5-20, categories from the taxonomy; startup fails on a typo |
 | `LISTING_TTL_DAYS` | 30 | 1-365 |
-| `REQUIRE_VERIFIED_SELLER` | `true` in production, `false` otherwise | only activated shops may publish. Activation comes with payments (Week 9); until then production would block all publishing, so decide how shops get verified before launch |
+| `REQUIRE_VERIFIED_SELLER` | `true` in production, `false` otherwise | only activated shops may publish. A shop is activated by paying the activation fee (`POST /v1/sellers/me/activate`, see [MPESA_INTEGRATION.md](MPESA_INTEGRATION.md)); without M-Pesa configured nobody can pay it, so production would block all publishing |
 
 ## Known gaps
 

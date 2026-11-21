@@ -135,6 +135,11 @@ func (s *Server) setConsent(w http.ResponseWriter, r *http.Request, p principal)
 		badRequest(w, "purpose must be marketing, analytics or discount_unlock, and granted must be true or false")
 		return
 	}
+	if in.Purpose == "discount_unlock" && *in.Granted {
+		// Granting without the form would make a member who left no email or age bracket.
+		badRequest(w, "discount_unlock is granted by unlocking a discount (POST /v1/discount/unlock); here it can only be withdrawn")
+		return
+	}
 	typ := "consent.revoked"
 	if *in.Granted {
 		typ = "consent.granted"

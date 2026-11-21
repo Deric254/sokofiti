@@ -64,7 +64,7 @@ func TestReduceRejectsBadPayloads(t *testing.T) {
 }
 
 func TestReduceIgnoresStatelessTypes(t *testing.T) {
-	for _, typ := range []string{"payment.completed", "claim.page_viewed", "boost.purchased", "wallet.topup"} {
+	for _, typ := range []string{"intent.request_deal", "claim.page_viewed", "boost.purchased", "wallet.topup"} {
 		if st, err := Reduce(ev(typ, `{}`)); err != nil || st != nil {
 			t.Errorf("%s: got %v, %v", typ, st, err)
 		}

@@ -17,16 +17,20 @@ import (
 	"github.com/dericbi/sokofiti/backend/internal/auth"
 	"github.com/dericbi/sokofiti/backend/internal/blob"
 	"github.com/dericbi/sokofiti/backend/internal/capture"
+	"github.com/dericbi/sokofiti/backend/internal/embed"
 	"github.com/dericbi/sokofiti/backend/internal/emit"
+	"github.com/dericbi/sokofiti/backend/internal/enrich"
 	"github.com/dericbi/sokofiti/backend/internal/event"
 	"github.com/dericbi/sokofiti/backend/internal/listing"
 	"github.com/dericbi/sokofiti/backend/internal/store"
 )
 
 const (
-	termsVersion  = "2026-10"
-	applyTimeout  = 3 * time.Second // how long a write waits to see its own effect
-	requestBudget = 10 * time.Second
+	termsVersion = "2026-10"
+	// privacyVersion identifies the privacy-policy text the buyer agreed to when unlocking a discount.
+	privacyVersion = "2026-10"
+	applyTimeout   = 3 * time.Second // how long a write waits to see its own effect
+	requestBudget  = 10 * time.Second
 )
 
 type Server struct {
@@ -41,8 +45,20 @@ type Server struct {
 	Attest   attest.Verifier
 	Blobs    blob.Store
 	Listings listing.Config
-	Now      func() time.Time
-	Log      *slog.Logger
+	// Embedder and Parser are optional. Without an Embedder search uses text matching only; without a
+	// Parser it searches the raw query. Both are skipped, never fatal, when a provider is down.
+	Embedder embed.Embedder
+	Parser   enrich.Completer
+	// Pay is nil unless M-Pesa is configured; top-ups and shop activation then answer 503.
+	Pay PaymentGateway
+	// CallbackSecret is the secret path segment of the M-Pesa callback URL; empty disables the callback.
+	CallbackSecret string
+	// InternalToken guards the internal wallet routes (lock, capture, release); empty disables them.
+	InternalToken string
+	// ActivationFeeCents is the one-off shop activation fee; LeadFeeCents the default lead fee a lock holds.
+	ActivationFeeCents, LeadFeeCents int64
+	Now                              func() time.Time
+	Log                              *slog.Logger
 	// TrustIPHeader names a header set by a trusted proxy (e.g. "CF-Connecting-IP").
 	// Leave empty unless the service is reachable only through that proxy.
 	TrustIPHeader string
@@ -86,6 +102,23 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/deck", s.authed(s.getDeck))
 	mux.HandleFunc("POST /v1/swipe", s.authed(s.swipe))
 	mux.HandleFunc("GET /v1/me/interested", s.authed(s.interested))
+
+	mux.HandleFunc("POST /v1/discount/unlock", s.authed(s.unlockDiscount))
+
+	mux.HandleFunc("GET /v1/wallet/balance", s.authed(s.walletBalance))
+	mux.HandleFunc("GET /v1/wallet/ledger", s.authed(s.walletLedger))
+	mux.HandleFunc("POST /v1/wallet/topup", s.authed(s.walletTopup))
+	mux.HandleFunc("POST /v1/sellers/me/activate", s.authed(s.activateSeller))
+	mux.HandleFunc("GET /v1/payments/{id}", s.authed(s.getPayment))
+	mux.HandleFunc("POST /v1/payments/mpesa/callback/{token}", s.mpesaCallback)
+	mux.HandleFunc("POST /v1/wallet/lock", s.internal(s.walletLockFee))
+	mux.HandleFunc("POST /v1/wallet/capture", s.internal(s.walletCapture))
+	mux.HandleFunc("POST /v1/wallet/release", s.internal(s.walletRelease))
+	mux.HandleFunc("POST /v1/search", s.authed(s.search))
+	mux.HandleFunc("GET /v1/search/suggestions", s.authed(s.searchSuggestions))
+	mux.HandleFunc("GET /v1/search/history", s.authed(s.searchHistory))
+	mux.HandleFunc("GET /v1/listings/{id}/similar", s.authed(s.similarListings))
+	mux.HandleFunc("GET /v1/listings/{id}/also-viewed", s.authed(s.alsoViewed))
 
 	return s.recoverer(s.base(mux))
 }

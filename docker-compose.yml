@@ -130,6 +130,7 @@ services:
   api:
     <<: *go-service
     build: { context: ./backend, args: { SERVICE: api } }
+    env_file: [.env] # carries LLM_*, EMBED_* (docs/SEARCH.md), MPESA_*, MPESA_ACTIVATION_FEE_KES and WALLET_LEAD_FEE_KES (docs/MPESA_INTEGRATION.md); all optional
     depends_on:
       db-init: { condition: service_completed_successfully }
       minio-init: { condition: service_completed_successfully }
@@ -190,6 +191,22 @@ services:
       REDIS_URL: redis://redis:6379/0
       INGEST_URL: http://ingest:8080
       SOKO_SIGNING_KEY: ${SOKO_SIGNING_KEY:?run `make init` first}
+      # Optional: with EMBED_PROVIDERS unset the scheduler does not embed listings (docs/SEARCH.md)
+      EMBED_PROVIDERS: ${EMBED_PROVIDERS:-}
+      EMBED_HUGGINGFACE_API_KEY: ${EMBED_HUGGINGFACE_API_KEY:-}
+      EMBED_CLOUDFLARE_ACCOUNT_ID: ${EMBED_CLOUDFLARE_ACCOUNT_ID:-}
+      EMBED_CLOUDFLARE_API_KEY: ${EMBED_CLOUDFLARE_API_KEY:-}
+      EMBED_INTERVAL: ${EMBED_INTERVAL:-30s}
+      # Optional: with MPESA_* unset pending payments are not reconciled (docs/MPESA_INTEGRATION.md)
+      MPESA_ENV: ${MPESA_ENV:-sandbox}
+      MPESA_CONSUMER_KEY: ${MPESA_CONSUMER_KEY:-}
+      MPESA_CONSUMER_SECRET: ${MPESA_CONSUMER_SECRET:-}
+      MPESA_PASSKEY: ${MPESA_PASSKEY:-}
+      MPESA_SHORTCODE: ${MPESA_SHORTCODE:-}
+      MPESA_CALLBACK_BASE: ${MPESA_CALLBACK_BASE:-}
+      MPESA_CALLBACK_SECRET: ${MPESA_CALLBACK_SECRET:-}
+      WALLET_RELEASE_INTERVAL: ${WALLET_RELEASE_INTERVAL:-5m}
+      WALLET_HOURLY_INTERVAL: ${WALLET_HOURLY_INTERVAL:-1h}
     ports: ["127.0.0.1:8084:8084"]
 
 volumes: { cockroach-data: {}, redpanda-data: {}, clickhouse-data: {}, meili-data: {}, minio-data: {} }

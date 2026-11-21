@@ -29,7 +29,7 @@ demo: ## Post a signed event and read the derived state back
 
 test-models: ## Model-runner tests + Go<->ONNX live tests (needs: pip install -r tools/modelrunner/requirements-dev.txt)
 	cd tools/modelrunner && python3 -m unittest -v test_server
-	tools/modelrunner/live_test.sh
+	bash tools/modelrunner/live_test.sh
 
 signup: ## Sign up through the public API (dev: the OTP is printed in the api logs)
 	@read -p "Phone (e.g. 0791360805): " P; \

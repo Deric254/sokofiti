@@ -52,5 +52,5 @@ Needs **PostGIS on PostgreSQL** (`CREATE EXTENSION postgis`; use the `postgis/po
 ## Known gaps
 
 - **Boosts, indexed (scraped) vendors and First Dibs** are modelled (`boost_amount`, `source`) and handled by the algorithm and tests, but nothing sets them yet: they arrive in later weeks. The code paths are exercised by synthetic candidates and by a test that marks rows `indexed` directly.
-- No discount tags or premium timing on cards (Week 8); no report flow behind swipe-down; no dead-stock suggestions yet.
+- Every card carries its discount tag ([DISCOUNT.md](DISCOUNT.md)); no premium timing on cards; no report flow behind swipe-down; no dead-stock suggestions yet.
 - A card's `next_cursor` is the previous deck id. It only varies the cache key and the sampling seed; progress comes from the served-set, not the cursor.

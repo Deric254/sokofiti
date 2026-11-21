@@ -554,7 +554,12 @@ func (s *Server) getListing(w http.ResponseWriter, r *http.Request, p principal)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"listing": sellerView(l, reasons)})
 	case l.Status == "published" && (l.ExpiresAt == nil || l.ExpiresAt.After(s.Now())):
-		writeJSON(w, http.StatusOK, map[string]any{"listing": buyerView(l)})
+		view := buyerView(l)
+		if err := s.attachViewDiscounts(r.Context(), p.UserID, []map[string]any{view}); err != nil {
+			internalErr(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"listing": view})
 	default:
 		notFound(w, "listing not found")
 	}
