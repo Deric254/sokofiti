@@ -73,7 +73,10 @@ func sellerView(l store.Listing, captureReasons []string) map[string]any {
 		"category": l.Category, "subcategory": l.Subcategory, "condition": l.Condition,
 		"base_price_cents": l.BasePriceCents, "location": map[string]float64{"lat": l.Lat, "lng": l.Lng},
 		"capture_id": l.CaptureID, "created_at": l.CreatedAt, "published_at": l.PublishedAt,
-		"expires_at": l.ExpiresAt, "sold_at": l.SoldAt,
+		"expires_at": l.ExpiresAt, "sold_at": l.SoldAt, "quantity": l.Quantity,
+	}
+	if l.ShortCode != "" {
+		v["short_code"] = l.ShortCode
 	}
 	if l.PublicImageKey != "" {
 		v["image_url"] = "/v1/listings/" + l.ID + "/image"

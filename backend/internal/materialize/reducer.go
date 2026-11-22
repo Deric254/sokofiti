@@ -80,6 +80,14 @@ func reduce(e event.Event) ([]Stmt, error) {
 		}, nil
 	case "discount.unlocked":
 		return discountUnlocked(e)
+	case "sale.recorded":
+		return saleRecorded(e)
+	case "sale.assigned":
+		return saleAssigned(e)
+	case "listing.stock_set":
+		return listingStockSet(e)
+	case "invoice.attempted", "invoice.signed", "invoice.deferred", "invoice.failed", "invoice.uncertain", "invoice.requeued":
+		return invoiceEvent(e)
 	case "payment.initiated":
 		return paymentInitiated(e)
 	case "payment.completed":
@@ -220,10 +228,23 @@ func sellerCreated(e event.Event) ([]Stmt, error) {
 		[]any{e.Subject.ID, p.UserID, strings.TrimSpace(p.ShopName), p.Lat, p.Lng, p.RadiusM, e.Timestamp}}}, nil
 }
 
+var (
+	tillRe   = regexp.MustCompile(`^[0-9]{5,7}$`)
+	kraPinRe = regexp.MustCompile(`^[AP][0-9]{9}[A-Z]$`)
+)
+
+// ValidTill reports whether s is a Lipa na M-Pesa till or paybill number (5-7 digits).
+func ValidTill(s string) bool { return tillRe.MatchString(s) }
+
+// ValidKRAPin reports whether s has the shape of a KRA PIN: A (individual) or P (company), nine digits, a letter.
+func ValidKRAPin(s string) bool { return kraPinRe.MatchString(s) }
+
 func sellerUpdated(e event.Event) ([]Stmt, error) {
 	var p struct {
-		ShopName *string `json:"shop_name"`
-		RadiusM  *int    `json:"radius_m"`
+		ShopName   *string `json:"shop_name"`
+		RadiusM    *int    `json:"radius_m"`
+		TillNumber *string `json:"till_number"`
+		KRAPin     *string `json:"kra_pin"`
 	}
 	if err := decode(e, &p); err != nil {
 		return nil, err
@@ -234,8 +255,17 @@ func sellerUpdated(e event.Event) ([]Stmt, error) {
 	if p.RadiusM != nil && !radii[*p.RadiusM] {
 		return nil, fmt.Errorf("seller.updated: radius_m must be 500, 1000, 2000 or 5000")
 	}
+	// an empty string clears the value
+	if p.TillNumber != nil && *p.TillNumber != "" && !ValidTill(*p.TillNumber) {
+		return nil, fmt.Errorf("seller.updated: till_number must be 5-7 digits")
+	}
+	if p.KRAPin != nil && *p.KRAPin != "" && !ValidKRAPin(*p.KRAPin) {
+		return nil, fmt.Errorf("seller.updated: kra_pin must look like A123456789Z")
+	}
 	return []Stmt{{`UPDATE sellers SET shop_name = COALESCE($2, shop_name), radius_m = COALESCE($3, radius_m),
-		updated_at = $4 WHERE id = $1`, []any{e.Subject.ID, trimPtr(p.ShopName), p.RadiusM, e.Timestamp}}}, nil
+		till_number = CASE WHEN $5::TEXT IS NULL THEN till_number ELSE NULLIF($5::TEXT, '') END,
+		kra_pin = CASE WHEN $6::TEXT IS NULL THEN kra_pin ELSE NULLIF($6::TEXT, '') END,
+		updated_at = $4 WHERE id = $1`, []any{e.Subject.ID, trimPtr(p.ShopName), p.RadiusM, e.Timestamp, p.TillNumber, p.KRAPin}}}, nil
 }
 
 // ConsentPurposes are the purposes a user can grant or revoke. "terms" can be granted only.

@@ -1,6 +1,9 @@
 import 'dart:async';
 
 import 'package:camera/camera.dart';
+// Newer Flutter releases deprecate this import in favour of package:material_ui; move to that
+// package when it is adopted. Until then the notice must not fail `flutter analyze` in CI.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 

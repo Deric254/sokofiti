@@ -36,12 +36,14 @@ type Listing struct {
 	PublishedAt    *time.Time
 	ExpiresAt      *time.Time
 	SoldAt         *time.Time
+	Quantity       int
+	ShortCode      string
 }
 
 const listingCols = `l.id, l.seller_id, s.user_id, s.shop_name, l.status, l.title, l.description, l.category, l.subcategory,
 	l.condition, l.base_price_cents, l.display_price_cents, l.markup_percent::FLOAT8, l.lat, l.lng,
 	COALESCE(l.capture_id::TEXT, ''), COALESCE(l.public_image_key, ''), COALESCE(l.flag_reason, ''),
-	l.created_at, l.published_at, l.expires_at, l.sold_at`
+	l.created_at, l.published_at, l.expires_at, l.sold_at, l.quantity, COALESCE(l.short_code, '')`
 
 type rowScanner interface{ Scan(dest ...any) error }
 
@@ -49,7 +51,7 @@ func scanListing(r rowScanner) (Listing, error) {
 	var l Listing
 	err := r.Scan(&l.ID, &l.SellerID, &l.SellerUserID, &l.ShopName, &l.Status, &l.Title, &l.Description, &l.Category,
 		&l.Subcategory, &l.Condition, &l.BasePriceCents, &l.DisplayCents, &l.MarkupPercent, &l.Lat, &l.Lng,
-		&l.CaptureID, &l.PublicImageKey, &l.FlagReason, &l.CreatedAt, &l.PublishedAt, &l.ExpiresAt, &l.SoldAt)
+		&l.CaptureID, &l.PublicImageKey, &l.FlagReason, &l.CreatedAt, &l.PublishedAt, &l.ExpiresAt, &l.SoldAt, &l.Quantity, &l.ShortCode)
 	return l, err
 }
 

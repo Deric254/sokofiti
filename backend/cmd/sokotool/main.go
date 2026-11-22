@@ -2,18 +2,22 @@
 //
 //	sokotool keygen
 //	sokotool sign <type> <subject-uuid> '<payload-json>'   (reads SOKO_SIGNING_KEY)
+//	sokotool register-c2b <shortcode>                      (reads MPESA_*; registers where Safaricom reports payments to that till)
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/dericbi/sokofiti/backend/internal/event"
+	"github.com/dericbi/sokofiti/backend/internal/mpesa"
 )
 
 func main() {
@@ -43,12 +47,27 @@ func main() {
 			event.Actor{ID: actor, Role: "system"}, event.Subject{ID: os.Args[3], Type: "entity"}, payload, time.Now())
 		check(err)
 		fmt.Println(string(raw))
+	case "register-c2b":
+		if len(os.Args) != 3 {
+			usage()
+		}
+		client, _, err := mpesa.FromEnv(os.Getenv, &http.Client{Timeout: 20 * time.Second}, time.Now)
+		check(err)
+		if client == nil {
+			fatal("MPESA_* is not set")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		check(client.RegisterC2B(ctx, os.Args[2]))
+		fmt.Println("registered: Safaricom will report payments to", os.Args[2], "at your callback URLs")
 	default:
 		usage()
 	}
 }
 
-func usage()           { fatal("usage: sokotool keygen | sokotool sign <type> <subject-uuid> '<payload-json>'") }
+func usage() {
+	fatal("usage: sokotool keygen | sokotool sign <type> <subject-uuid> '<payload-json>' | sokotool register-c2b <shortcode>")
+}
 func fatal(msg string) { fmt.Fprintln(os.Stderr, msg); os.Exit(2) }
 func check(err error) {
 	if err != nil {

@@ -80,6 +80,21 @@ Full rules, privacy and performance: [DECK.md](DECK.md).
 | `GET /v1/me/interested` | live listings swiped right, newest first |
 | `PATCH /v1/users/me` | now also accepts `radius_m` |
 
+## Sales, stock and invoices 🔒
+
+Flow, rules and the invoice state machine: [ETIMS_INTEGRATION.md](ETIMS_INTEGRATION.md).
+
+| Method & path | Notes |
+|---|---|
+| `PATCH /v1/sellers/me` | now also `till_number` (5-7 digits) and `kra_pin` (`P051234567K`); `""` clears; 409 if the till is another shop's |
+| `PUT /v1/listings/{id}/stock` | `{quantity?: 0-100000, short_code?: 1-12 of [A-Za-z0-9-]}`; the listing view shows `quantity` and `short_code` |
+| `GET /v1/sales` | `?status=completed\|unmatched&limit&cursor` -> `{sales[{id, listing_id?, trans_id, amount_cents, bill_ref, payer_name, msisdn, status, oversold?, paid_at, invoice?}], next_cursor?}` |
+| `POST /v1/sales/{id}/assign` | `{listing_id}` -> `{sale}`; 409 if already matched, 404 for another shop's sale or listing |
+| `GET /v1/invoices` | `?status=pending\|sending\|generated\|failed\|uncertain&limit&cursor` -> `{invoices[]}` |
+| `GET /v1/invoices/{id}` | `{invoice: {id, sale_id, status, trader_invoice_no?, invoice_no?, receipt_signature?, qr_url?, attempts, last_error?, created_at, signed_at?}}` |
+| `POST /v1/invoices/{id}/retry` | failed only (409 otherwise) |
+| `POST /v1/payments/mpesa/c2b/{secret}/confirmation`, `/validation` | Safaricom's till-payment notifications. Not for clients; 404 without the secret |
+
 ## Wallet and payments 🔒
 
 Money model, rules and the internal hold operations: [WALLET.md](WALLET.md). M-Pesa flow, callback security and setup: [MPESA_INTEGRATION.md](MPESA_INTEGRATION.md). All need a registered shop (404 otherwise) unless noted.

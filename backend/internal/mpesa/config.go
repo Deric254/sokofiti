@@ -10,7 +10,11 @@ import (
 )
 
 // CallbackPath is where the platform receives STK Push results; the secret is appended as the last segment.
-const CallbackPath = "/v1/payments/mpesa/callback/"
+// C2BPath is where it receives customer payments to a till; the secret is followed by /confirmation or /validation.
+const (
+	CallbackPath = "/v1/payments/mpesa/callback/"
+	C2BPath      = "/v1/payments/mpesa/c2b/"
+)
 
 var secretRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{24,128}$`)
 
@@ -51,9 +55,10 @@ func FromEnv(getenv func(string) string, hc *http.Client, now func() time.Time) 
 	if env == "" {
 		env = "sandbox"
 	}
+	base := strings.TrimRight(getenv("MPESA_CALLBACK_BASE"), "/")
 	c, err := New(Config{Env: env, ConsumerKey: getenv("MPESA_CONSUMER_KEY"), ConsumerSecret: getenv("MPESA_CONSUMER_SECRET"),
-		Passkey: getenv("MPESA_PASSKEY"), Shortcode: getenv("MPESA_SHORTCODE"),
-		CallbackURL: strings.TrimRight(getenv("MPESA_CALLBACK_BASE"), "/") + CallbackPath + secret}, hc, now)
+		Passkey: getenv("MPESA_PASSKEY"), Shortcode: getenv("MPESA_SHORTCODE"), CallbackURL: base + CallbackPath + secret,
+		C2BConfirmationURL: base + C2BPath + secret + "/confirmation", C2BValidationURL: base + C2BPath + secret + "/validation"}, hc, now)
 	if err != nil {
 		return nil, "", err
 	}

@@ -367,6 +367,11 @@ func looseInt(raw json.RawMessage) (int64, bool) {
 	return 0, false
 }
 
+// secretEqual compares a presented secret with the configured one in constant time.
+func secretEqual(got, want string) bool {
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
 func ack(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{"ResultCode": 0, "ResultDesc": "Accepted"})
 }
@@ -375,7 +380,7 @@ func ack(w http.ResponseWriter) {
 // credentials, so the URL carries a secret; and even then nothing is believed that does not match a
 // payment we started (checkout id, amount). Duplicates are harmless: a settled payment is ignored.
 func (s *Server) mpesaCallback(w http.ResponseWriter, r *http.Request) {
-	if s.CallbackSecret == "" || subtle.ConstantTimeCompare([]byte(r.PathValue("token")), []byte(s.CallbackSecret)) != 1 {
+	if s.CallbackSecret == "" || !secretEqual(r.PathValue("token"), s.CallbackSecret) {
 		notFound(w, "not found")
 		return
 	}

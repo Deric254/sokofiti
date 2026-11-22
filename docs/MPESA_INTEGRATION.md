@@ -46,6 +46,16 @@ A failure recorded in error is not final: a later success for the same payment (
 
 A callback can be lost. Every hour the scheduler asks Safaricom (STK Push Query, at most one request per 1.1 s) about each payment pending for over an hour: a success completes it, a final failure fails it, "still being processed" or an unreachable Safaricom leaves it for the next pass. A payment Safaricom still cannot account for after **3 days** is marked failed (`unresolved after 3 days`). A payment recovered this way has no receipt number.
 
+## Customers paying a till (C2B)
+
+Separate from the STK Push flows above: here the customer starts the payment (Lipa na M-Pesa, Pay Bill or Buy Goods) to a **shop's till**, typing the listing's short code as the account number. Safaricom then reports it. What happens next (matching to the shop and listing, stock, unmatched payments, the invoice) is in [ETIMS_INTEGRATION.md](ETIMS_INTEGRATION.md).
+
+- `POST /v1/payments/mpesa/c2b/{secret}/confirmation`: every completed payment. Same secret as the STK callback, compared in constant time; anything else gets 404.
+- `POST /v1/payments/mpesa/c2b/{secret}/validation`: always answers accept (`{"ResultCode":"0"}`): money is never refused for a bookkeeping reason; what cannot be matched is kept as unmatched.
+- The receipt number (`TransID`) and amount are validated (1 cent to KES 250,000); numbers and strings are both accepted for amount and shortcode, as Daraja sends either. A payment is acknowledged only after it is recorded; if recording fails the answer is 503 so Safaricom may redeliver. A redelivery is recognised (fast path: a 24 h Redis marker; authoritative: the unique receipt number).
+- **Registering the URLs.** Daraja must be told where to send each till's payments, once per shortcode, by the holder of that shortcode's Daraja app: `sokotool register-c2b <shortcode>` (reads the same `MPESA_*` variables and registers the confirmation and validation URLs above, response type `Completed`, via Daraja's v2 register-URL API). Run it again if the URLs or secret change.
+- The phone number arrives masked (v1) or hashed (v2); it is stored as received and never used to contact anyone.
+
 ## Setup
 
 1. Create a Daraja app at https://developer.safaricom.co.ke and note the **consumer key**, **consumer secret**, and, for the sandbox, the test **shortcode** (174379) and **passkey**.
@@ -78,4 +88,4 @@ Without these variables the API still runs; top-ups and activation answer 503 `p
 - **No live Daraja call has been made.** The client and the callback handling are tested against fakes built from Safaricom's documented request and response shapes (including the "being processed" query answer, `500.001.1001`, and result codes arriving as strings in the query but numbers in the callback). Run a sandbox top-up end to end before relying on them; the likeliest differences are small field-format ones.
 - Callbacks are not restricted to Safaricom's published IP ranges, only to the secret URL. Restricting them at your edge is a cheap extra layer.
 - The internal wallet routes share `INTERNAL_API_TOKEN` with the materializer's state API and are served by the public API; block `/v1/wallet/lock`, `/capture` and `/release` at the edge, or call them only from inside your network.
-- **C2B** (customers paying a seller's till, matched to listings by a bill reference, decrementing stock, issuing eTIMS invoices) is Feature 1.9's other half and arrives with eTIMS in Week 10.
+- **C2B** (above) is likewise untested against Safaricom. A shop's own till can only report to SokoFiti if its Daraja shortcode is under an app whose credentials SokoFiti holds, or if the shop registers the URLs itself; decide how shops will be onboarded onto this before launch.

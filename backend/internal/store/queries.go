@@ -26,14 +26,17 @@ type User struct {
 }
 
 type Seller struct {
-	ID                 string    `json:"id"`
-	ShopName           string    `json:"shop_name"`
-	Lat                float64   `json:"lat"`
-	Lng                float64   `json:"lng"`
-	RadiusM            int       `json:"radius_m"`
-	Status             string    `json:"status"`
-	WalletBalanceCents int64     `json:"wallet_balance_cents"`
-	CreatedAt          time.Time `json:"created_at"`
+	ID                 string  `json:"id"`
+	ShopName           string  `json:"shop_name"`
+	Lat                float64 `json:"lat"`
+	Lng                float64 `json:"lng"`
+	RadiusM            int     `json:"radius_m"`
+	Status             string  `json:"status"`
+	WalletBalanceCents int64   `json:"wallet_balance_cents"`
+	// TillNumber and KRAPin are the shop's own payment and tax details, shown only to the shop.
+	TillNumber string    `json:"till_number,omitempty"`
+	KRAPin     string    `json:"kra_pin,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 const userCols = `id, COALESCE(phone_e164, ''), COALESCE(display_name, ''), consumer_needs::TEXT, COALESCE(email, ''), COALESCE(age_bracket, ''), COALESCE(gender, ''), is_premium, radius_m, created_at`
@@ -62,16 +65,25 @@ func (s *Store) UserByPhone(ctx context.Context, phone string) (User, error) {
 	return s.scanUser(s.DB.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE phone_e164 = $1 AND deleted_at IS NULL`, phone))
 }
 
-// SellerByUser returns the seller profile owned by a user.
-func (s *Store) SellerByUser(ctx context.Context, userID string) (Seller, error) {
+const sellerCols = `id, shop_name, lat, lng, radius_m, status, wallet_balance_cents, COALESCE(till_number, ''), COALESCE(kra_pin, ''), created_at`
+
+func scanSeller(row *sql.Row) (Seller, error) {
 	var v Seller
-	err := s.DB.QueryRowContext(ctx, `SELECT id, shop_name, lat, lng, radius_m, status, wallet_balance_cents, created_at
-		FROM sellers WHERE user_id = $1`, userID).
-		Scan(&v.ID, &v.ShopName, &v.Lat, &v.Lng, &v.RadiusM, &v.Status, &v.WalletBalanceCents, &v.CreatedAt)
+	err := row.Scan(&v.ID, &v.ShopName, &v.Lat, &v.Lng, &v.RadiusM, &v.Status, &v.WalletBalanceCents, &v.TillNumber, &v.KRAPin, &v.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Seller{}, materialize.ErrNotFound
 	}
 	return v, err
+}
+
+// SellerByUser returns the seller profile owned by a user.
+func (s *Store) SellerByUser(ctx context.Context, userID string) (Seller, error) {
+	return scanSeller(s.DB.QueryRowContext(ctx, `SELECT `+sellerCols+` FROM sellers WHERE user_id = $1`, userID))
+}
+
+// SellerByTill returns the shop that registered this till or paybill number.
+func (s *Store) SellerByTill(ctx context.Context, till string) (Seller, error) {
+	return scanSeller(s.DB.QueryRowContext(ctx, `SELECT `+sellerCols+` FROM sellers WHERE till_number = $1`, till))
 }
 
 // Consents returns the current granted/revoked state per purpose.

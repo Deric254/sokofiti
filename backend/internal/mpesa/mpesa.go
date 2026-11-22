@@ -37,6 +37,9 @@ type Config struct {
 	Passkey        string
 	Shortcode      string
 	CallbackURL    string
+	// C2BConfirmationURL and C2BValidationURL are where Safaricom reports customer payments to a till; see RegisterC2B.
+	C2BConfirmationURL string
+	C2BValidationURL   string
 }
 
 // RateLimitedError means Daraja answered 429 on every attempt.
@@ -301,4 +304,31 @@ func (c *Client) STKQuery(ctx context.Context, checkoutRequestID string) (QueryR
 		return QueryResult{}, apiError(status, body)
 	}
 	return QueryResult{Final: true, Code: code, Desc: truncate(out.ResultDesc, 200)}, nil
+}
+
+// RegisterC2B tells Safaricom where to send payments made to the given till or paybill: the confirmation URL
+// (every completed payment) and the validation URL. ResponseType "Completed" means a payment goes through
+// even if the validation URL cannot be reached. It must be run once per shortcode, by the holder of that
+// shortcode's Daraja app, and again if the URLs change.
+func (c *Client) RegisterC2B(ctx context.Context, shortcode string) error {
+	if c.cfg.C2BConfirmationURL == "" || c.cfg.C2BValidationURL == "" {
+		return errors.New("mpesa: the C2B URLs are not configured")
+	}
+	if _, err := strconv.ParseUint(shortcode, 10, 32); err != nil {
+		return errors.New("mpesa: shortcode must be numeric")
+	}
+	status, body, err := c.call(ctx, "/mpesa/c2b/v2/registerurl", map[string]any{
+		"ShortCode": shortcode, "ResponseType": "Completed",
+		"ConfirmationURL": c.cfg.C2BConfirmationURL, "ValidationURL": c.cfg.C2BValidationURL,
+	})
+	if err != nil {
+		return err
+	}
+	var out struct {
+		ResponseCode string `json:"ResponseCode"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &out) != nil || out.ResponseCode != "0" {
+		return apiError(status, body)
+	}
+	return nil
 }

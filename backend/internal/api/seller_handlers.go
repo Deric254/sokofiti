@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/dericbi/sokofiti/backend/internal/event"
@@ -85,11 +86,14 @@ func (s *Server) getSeller(w http.ResponseWriter, r *http.Request, p principal) 
 	writeJSON(w, http.StatusOK, map[string]any{"seller": sel})
 }
 
-// PATCH /v1/sellers/me — name and radius only; moving a shop needs re-verification (later).
+// PATCH /v1/sellers/me — name, radius, till number and KRA PIN; moving a shop needs re-verification (later).
+// An empty till_number or kra_pin clears it.
 func (s *Server) patchSeller(w http.ResponseWriter, r *http.Request, p principal) {
 	var in struct {
-		ShopName *string `json:"shop_name"`
-		RadiusM  *int    `json:"radius_m"`
+		ShopName   *string `json:"shop_name"`
+		RadiusM    *int    `json:"radius_m"`
+		TillNumber *string `json:"till_number"`
+		KRAPin     *string `json:"kra_pin"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -110,6 +114,22 @@ func (s *Server) patchSeller(w http.ResponseWriter, r *http.Request, p principal
 		}
 		payload["radius_m"] = *in.RadiusM
 	}
+	if in.TillNumber != nil {
+		till := strings.TrimSpace(*in.TillNumber)
+		if till != "" && !materialize.ValidTill(till) {
+			badRequest(w, "till_number must be 5-7 digits")
+			return
+		}
+		payload["till_number"] = till
+	}
+	if in.KRAPin != nil {
+		pin := strings.ToUpper(strings.TrimSpace(*in.KRAPin))
+		if pin != "" && !materialize.ValidKRAPin(pin) {
+			badRequest(w, "kra_pin must look like A123456789Z")
+			return
+		}
+		payload["kra_pin"] = pin
+	}
 	if len(payload) == 0 {
 		badRequest(w, "nothing to update")
 		return
@@ -126,6 +146,12 @@ func (s *Server) patchSeller(w http.ResponseWriter, r *http.Request, p principal
 	if sel.Status == "suspended" {
 		writeErr(w, http.StatusForbidden, "forbidden", "this shop is suspended")
 		return
+	}
+	if till, _ := payload["till_number"].(string); till != "" {
+		if other, err := s.Store.SellerByTill(r.Context(), till); err == nil && other.ID != sel.ID {
+			conflict(w, "that till number is registered to another shop")
+			return
+		}
 	}
 	id, err := s.Emitter.Emit(r.Context(), "seller.updated", s.actor(p, "seller"), event.Subject{ID: sel.ID, Type: "seller"}, payload)
 	if err != nil {

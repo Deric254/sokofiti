@@ -259,3 +259,63 @@ func TestNewValidatesConfiguration(t *testing.T) {
 		t.Fatalf("http callback must be tolerated in the sandbox: %v", err)
 	}
 }
+
+func TestRegisterC2BSendsTheUrlsAndReportsRejection(t *testing.T) {
+	var got map[string]any
+	var path string
+	reply := `{"OriginatorCoversationID":"x","ResponseCode":"0","ResponseDescription":"Success"}`
+	status := 200
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/v1/generate", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"t","expires_in":"3599"}`))
+	})
+	mux.HandleFunc("/mpesa/c2b/", func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &got)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(reply))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, err := New(Config{Env: "sandbox", ConsumerKey: "k", ConsumerSecret: "s", Passkey: "p", Shortcode: "174379",
+		CallbackURL: "https://api.example.com/cb", C2BConfirmationURL: "https://api.example.com/c2b/sec/confirmation",
+		C2BValidationURL: "https://api.example.com/c2b/sec/validation"}, srv.Client(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.base = srv.URL
+	if err := c.RegisterC2B(context.Background(), "600638"); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/mpesa/c2b/v2/registerurl" || got["ShortCode"] != "600638" || got["ResponseType"] != "Completed" ||
+		got["ConfirmationURL"] != "https://api.example.com/c2b/sec/confirmation" || got["ValidationURL"] != "https://api.example.com/c2b/sec/validation" {
+		t.Fatalf("%s %v", path, got)
+	}
+	reply, status = `{"errorCode":"500.003.1001","errorMessage":"URLs already registered"}`, 500
+	var ae *APIError
+	if err := c.RegisterC2B(context.Background(), "600638"); !errors.As(err, &ae) || ae.Code != "500.003.1001" {
+		t.Fatalf("%v", err)
+	}
+	if err := c.RegisterC2B(context.Background(), "abc"); err == nil {
+		t.Fatal("a non-numeric shortcode was sent")
+	}
+	c.cfg.C2BConfirmationURL = ""
+	if err := c.RegisterC2B(context.Background(), "600638"); err == nil {
+		t.Fatal("registering without URLs must fail")
+	}
+}
+
+func TestFromEnvBuildsTheC2BUrlsFromTheSecret(t *testing.T) {
+	env := map[string]string{"MPESA_CONSUMER_KEY": "k", "MPESA_CONSUMER_SECRET": "s", "MPESA_PASSKEY": "p", "MPESA_SHORTCODE": "174379",
+		"MPESA_CALLBACK_BASE": "https://api.example.com/", "MPESA_CALLBACK_SECRET": "abcdefghijklmnopqrstuvwx"}
+	c, secret, err := FromEnv(func(k string) string { return env[k] }, http.DefaultClient, time.Now)
+	if err != nil || secret != "abcdefghijklmnopqrstuvwx" {
+		t.Fatal(err)
+	}
+	if c.cfg.C2BConfirmationURL != "https://api.example.com/v1/payments/mpesa/c2b/abcdefghijklmnopqrstuvwx/confirmation" ||
+		c.cfg.C2BValidationURL != "https://api.example.com/v1/payments/mpesa/c2b/abcdefghijklmnopqrstuvwx/validation" ||
+		c.cfg.CallbackURL != "https://api.example.com/v1/payments/mpesa/callback/abcdefghijklmnopqrstuvwx" {
+		t.Fatalf("%+v", c.cfg)
+	}
+}

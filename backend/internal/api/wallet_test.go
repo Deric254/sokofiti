@@ -699,7 +699,7 @@ func (h *harness) walletJobs(f *fakeDaraja) *wallet.Service {
 
 func (h *harness) age(table, id string, by string) {
 	h.t.Helper()
-	col := map[string]string{"payments": "created_at", "wallet_locks": "locked_at"}[table]
+	col := map[string]string{"payments": "created_at", "wallet_locks": "locked_at", "invoices": "updated_at"}[table]
 	if _, err := h.st.DB.Exec(`UPDATE `+table+` SET `+col+` = now() - $2::INTERVAL WHERE id = $1`, id, by); err != nil {
 		h.t.Fatal(err)
 	}

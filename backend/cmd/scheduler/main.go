@@ -1,6 +1,6 @@
 // Command scheduler runs periodic platform jobs: expiring listings whose term has ended and keeping
 // listing embeddings current for semantic search, and the wallet jobs (payment reconciliation, releasing
-// unclaimed lead-fee holds, the ledger invariant check).
+// unclaimed lead-fee holds, the ledger invariant check) and the eTIMS invoicing job.
 // Safe to run several replicas.
 package main
 
@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -17,7 +18,9 @@ import (
 	"github.com/dericbi/sokofiti/backend/internal/config"
 	"github.com/dericbi/sokofiti/backend/internal/embed"
 	"github.com/dericbi/sokofiti/backend/internal/emit"
+	"github.com/dericbi/sokofiti/backend/internal/etims"
 	"github.com/dericbi/sokofiti/backend/internal/indexer"
+	"github.com/dericbi/sokofiti/backend/internal/invoicing"
 	"github.com/dericbi/sokofiti/backend/internal/lifecycle"
 	"github.com/dericbi/sokofiti/backend/internal/mpesa"
 	"github.com/dericbi/sokofiti/backend/internal/store"
@@ -95,6 +98,23 @@ func main() {
 	hourlyEvery, err := time.ParseDuration(config.Default("WALLET_HOURLY_INTERVAL", "1h"))
 	if err != nil || hourlyEvery < time.Minute {
 		die("config: WALLET_HOURLY_INTERVAL must be a duration of at least 1m", os.ErrInvalid)
+	}
+	// Without an integrator, invoices stay queued (and visible to shops as pending) until one is configured.
+	if integrator, err := etims.FromEnv(os.Getenv, &http.Client{Timeout: 25 * time.Second}); err != nil {
+		die("etims config", err)
+	} else if integrator != nil {
+		rate, err := strconv.ParseFloat(config.Default("ETIMS_TAX_RATE", "16"), 64)
+		if err != nil || rate < 0 || rate > 100 {
+			die("config: ETIMS_TAX_RATE must be a percentage between 0 and 100", os.ErrInvalid)
+		}
+		invEvery, err := time.ParseDuration(config.Default("ETIMS_FLUSH_INTERVAL", "60s"))
+		if err != nil || invEvery < time.Second {
+			die("config: ETIMS_FLUSH_INTERVAL must be a duration of at least 1s", os.ErrInvalid)
+		}
+		go (&invoicing.Service{State: st, Signer: integrator, Emitter: emitter, Claim: claim, Log: log, Now: time.Now, TaxRate: rate}).Run(ctx, invEvery)
+		log.Info("eTIMS invoicing running", "interval", invEvery.String(), "tax_rate", rate)
+	} else {
+		log.Warn("ETIMS_INTEGRATOR_* unset: invoices are queued but not sent")
 	}
 	go (&wallet.Service{State: st, Gateway: gateway, Emitter: emitter, Claim: claim, Log: log, Now: time.Now,
 		QueryGap: 1100 * time.Millisecond}).Run(ctx, releaseEvery, hourlyEvery)

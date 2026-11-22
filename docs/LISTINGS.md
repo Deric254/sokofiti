@@ -56,3 +56,7 @@ Spec 1.8 describes dead-stock *suggestions* but no listing term, so this is a **
 - **Flagged is a dead end for now.** There is no moderator tool or "unflag" action, so a flagged listing can only be deleted (and its photo cannot be reused). Moderation is the missing piece; the status and reasons are recorded for it.
 - Admin approval of review captures, seller notifications, and shop re-verification are not built.
 - No buyer discovery yet (deck, search): `GET /v1/listings/{id}` only fetches one known listing. That is Weeks 6-7.
+
+## Stock and short code (Week 10)
+
+Every listing has a `quantity` (default 1) and an optional `short_code`, set with `PUT /v1/listings/{id}/stock`. A customer paying the shop's till types the short code as the M-Pesa account number; each matched payment takes one from stock, and the last one marks the listing `sold`. See [ETIMS_INTEGRATION.md](ETIMS_INTEGRATION.md).
