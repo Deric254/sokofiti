@@ -1,4 +1,4 @@
-.PHONY: init up down test vet demo signup test-models tunnel
+.PHONY: init up up-all down test vet demo signup test-models tunnel
 
 init: ## Generate dev signing keys and secrets into .env (once)
 	@test ! -f .env || { echo ".env exists; delete it to regenerate"; exit 1; }
@@ -8,11 +8,14 @@ init: ## Generate dev signing keys and secrets into .env (once)
 	@echo "OTP_PEPPER=$$(openssl rand -hex 32)" >> .env
 	@echo "Wrote .env"
 
-up: ## Start the full local stack
+up: ## Start the core stack (everything the app needs to run)
 	docker compose up -d --build --wait
 
+up-all: ## Core stack plus the optional analytics (ClickHouse) and model-runner services
+	docker compose --profile analytics --profile models up -d --build --wait
+
 down:
-	docker compose down
+	docker compose --profile analytics --profile models --profile later down
 
 vet:
 	cd backend && gofmt -l . | (! grep .) && go vet ./...

@@ -17,8 +17,8 @@ import (
 
 // S3 talks to any S3-compatible endpoint using path-style addressing and AWS Signature V4.
 type S3 struct {
-	Endpoint  string // e.g. http://minio:9000 or https://<account>.r2.cloudflarestorage.com
-	Region    string // "auto" for R2, "us-east-1" for MinIO
+	Endpoint  string // e.g. https://<account>.r2.cloudflarestorage.com
+	Region    string // "auto" for R2, "us-east-1" for most others
 	Bucket    string
 	AccessKey string
 	SecretKey string

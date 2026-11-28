@@ -37,14 +37,15 @@ curl localhost:8081/v1/state/users/$ID -H "Authorization: Bearer $INTERNAL_API_T
 | Service | URL | Purpose |
 |---|---|---|
 | **api** | `localhost:8082` | public API — see [docs/API.md](docs/API.md) |
-| MinIO (capture images) | `localhost:9000` / console `9001` | bucket `sokofiti-captures`, created by `minio-init` |
+| capture images | volume `blobs` (`BLOB_DIR=/blobs`) | development store, no extra service; production uses Cloudflare R2 through `S3_ENDPOINT` |
 | scheduler (health) · verifier (health) · model runner | `8084` · `8083` · `8090` | Weeks 4-5 services; the scheduler also embeds listings (Week 7) and runs the wallet jobs (Week 9), the eTIMS invoicing job (Week 10) and the gap engine (Week 11) |
-| analytics (health) | `8085` | Week 11: copies events into ClickHouse, without personal data |
+| analytics (health) | `8085` | Week 11, optional (`make up-all`): copies events into ClickHouse, without personal data |
 | ingest | `localhost:8080` | `POST /v1/events`, `/healthz`, `/readyz` |
 | materializer | `localhost:8081` | `GET /v1/state/{users,sellers,listings}/{id}` (bearer token), health |
 | CockroachDB UI | `localhost:8088` | inspect derived state |
 | Redpanda | `localhost:19092` | Kafka API for host tools |
-| ClickHouse · Meilisearch · Redis · MinIO | 8123 · 7700 · 6379 · 9000/9001 | provisioned for later weeks; nothing writes to them yet |
+| Redis | 6379 | sessions, OTP, limits |
+| ClickHouse (profile `analytics`) · Meilisearch (profile `later`) | 8123 · 7700 | optional; ClickHouse is written by `analytics`, nothing uses Meilisearch yet |
 
 All ports bind to `127.0.0.1`. CockroachDB runs `--insecure`: **local development only**.
 
@@ -92,7 +93,7 @@ A seller can only add a photo by taking it live, in the real app, on a real devi
 - **The server reads the photo itself**: SHA-256 must match `sensor_hash`; the JPEG must decode (with a decompression-bomb guard); its own EXIF timestamp must agree with the claimed time and be < 5 min old; its own EXIF GPS (if present) must agree with the claimed position; accuracy must be ≤ 100 m. Gallery photos, screenshots (no EXIF) and forged claims fail.
 - **Unique photos:** one SHA-256 can back only one capture platform-wide.
 - **Device attestation** bound to *this nonce and this image* (Google Play Integrity; requires an unmodified Play-recognised app on a device meeting full device integrity). The development verifier is refused in production.
-- **Storage:** original image in S3-compatible storage (MinIO locally, Cloudflare R2 in production); the append-only event `capture.accepted` records the proof chain without the raw attestation token.
+- **Storage:** original image in storage (a local directory in development, Cloudflare R2 in production); the append-only event `capture.accepted` records the proof chain without the raw attestation token.
 - **Client:** `mobile/packages/sokofiti_capture` (camera plugin directly, no gallery dependency; CI fails if one appears).
 
 ## Verification and LLM enrichment (Week 4)

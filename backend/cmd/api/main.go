@@ -36,8 +36,7 @@ func main() {
 	log := config.Logger("api")
 	die := func(msg string, err error) { log.Error(msg, "err", err); os.Exit(2) }
 
-	env, err := config.Required("DATABASE_URL", "REDIS_URL", "INGEST_URL", "SOKO_SIGNING_KEY", "JWT_SECRET", "OTP_PEPPER",
-		"S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY")
+	env, err := config.Required("DATABASE_URL", "REDIS_URL", "INGEST_URL", "SOKO_SIGNING_KEY", "JWT_SECRET", "OTP_PEPPER")
 	if err != nil {
 		die("config", err)
 	}
@@ -149,8 +148,11 @@ func main() {
 	if internalToken != "" && len(internalToken) < 24 {
 		die("config", errors.New("INTERNAL_API_TOKEN must be at least 24 characters"))
 	}
-	blobs := &blob.S3{Endpoint: env["S3_ENDPOINT"], Region: config.Default("S3_REGION", "us-east-1"), Bucket: env["S3_BUCKET"],
-		AccessKey: env["S3_ACCESS_KEY"], SecretKey: env["S3_SECRET_KEY"], Now: time.Now}
+	blobs, blobDesc, err := blob.Open(os.Getenv, production)
+	if err != nil {
+		die("config", err)
+	}
+	log.Info("image storage", "store", blobDesc)
 	srv := &api.Server{
 		Store: st, Redis: rdb, Tokens: tokens, Sessions: auth.NewSessions(rdb), OTP: otp, Limiter: auth.NewLimiter(rdb),
 		Emitter: &emit.Emitter{URL: env["INGEST_URL"], Key: ed25519.PrivateKey(key), KeyID: config.Default("SIGNING_KEY_ID", "dev"),
@@ -168,6 +170,12 @@ func main() {
 // LLM_* variables as the verifier (and sharing its daily caps). It returns nil when no provider is
 // usable; searches then run on the raw query.
 func queryParser(log *slog.Logger, rdb *redis.Client, production bool) (enrich.Completer, error) {
+	// No providers listed at all is a valid setup (search then runs on the raw query); only a mistaken
+	// list (duplicates, unknown names, missing keys, all-free in production) is an error.
+	if len(config.List(os.Getenv("LLM_PROVIDERS"))) == 0 {
+		log.Warn("LLM_PROVIDERS unset: searches are not parsed into attributes")
+		return nil, nil
+	}
 	allowFree := !production
 	if v := os.Getenv("LLM_ALLOW_FREE"); v != "" {
 		var err error

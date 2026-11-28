@@ -1,5 +1,5 @@
 // Package blob stores binary objects (capture images) in S3-compatible storage:
-// MinIO locally, Cloudflare R2 in production.
+// a local directory in development and CI (Dir), Cloudflare R2 in production (S3). Open picks one.
 package blob
 
 import (

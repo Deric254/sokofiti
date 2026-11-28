@@ -27,7 +27,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "EXTENDED=1" >> "$GITHUB_ENV"
-            docker compose up -d --build --wait api scheduler analytics modelrunner
+            docker compose --profile analytics --profile models up -d --build --wait api scheduler analytics modelrunner
           else
             docker compose up -d --build --wait api
           fi
@@ -39,4 +39,4 @@ jobs:
           docker compose logs --no-color --tail 200
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile analytics --profile models --profile later down -v

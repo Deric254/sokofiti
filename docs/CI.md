@@ -29,17 +29,14 @@ Settings, Branches, Add branch protection rule for `main`:
 Private repositories need GitHub Pro, Team or Enterprise for branch protection. On the free plan, make it a habit to merge
 only from green PRs.
 
-## Pin the floating images
+## Images
 
-`docker-compose.yml` still uses `minio/minio:latest` and `minio/mc:latest`. Pin both to a release you have tested:
+Every image in `docker-compose.yml` is pinned to a version. Capture images are stored in a local volume in development and CI
+(`BLOB_DIR`), so no third-party object store is pulled. (MinIO withdrew its public images in 2026, which is what broke the
+`smoke` job on `minio/mc`.) Production uses Cloudflare R2. Dependabot proposes image updates as PRs.
 
-```bash
-docker compose pull minio minio-init
-docker image inspect minio/minio:latest --format '{{index .RepoDigests 0}}'
-docker image inspect minio/mc:latest --format '{{index .RepoDigests 0}}'
-```
-
-Put each printed `name@sha256:...` value in the `image:` line. Dependabot then proposes updates as PRs.
+The default stack is the core only. Optional services start with `--profile analytics` (ClickHouse and the analytics writer)
+and `--profile models` (the model runner); the nightly smoke run starts both.
 
 ## Run the smoke test yourself
 

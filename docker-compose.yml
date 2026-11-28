@@ -48,6 +48,7 @@ services:
     restart: "no"
 
   clickhouse:
+    profiles: [analytics]
     image: clickhouse/clickhouse-server:24.8
     ports: ["127.0.0.1:8123:8123"]
     volumes: [clickhouse-data:/var/lib/clickhouse]
@@ -58,7 +59,8 @@ services:
       timeout: 3s
       retries: 20
 
-  meilisearch:
+  meilisearch: # provisioned for a later week; nothing uses it yet
+    profiles: [later]
     image: getmeili/meilisearch:v1.11
     environment: { MEILI_ENV: development }
     ports: ["127.0.0.1:7700:7700"]
@@ -79,25 +81,8 @@ services:
       timeout: 3s
       retries: 20
 
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
-    environment: { MINIO_ROOT_USER: sokofiti, MINIO_ROOT_PASSWORD: sokofiti-dev-only }
-    ports: ["127.0.0.1:9000:9000", "127.0.0.1:9001:9001"]
-    volumes: [minio-data:/data]
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
-  minio-init:
-    image: minio/mc:latest
-    depends_on: { minio: { condition: service_healthy } }
-    entrypoint: ["/bin/sh", "-c", "mc alias set local http://minio:9000 sokofiti sokofiti-dev-only && mc mb --ignore-existing local/sokofiti-captures"]
-    restart: "no"
-
-  modelrunner:
+  modelrunner: # optional until trained weights exist in ./models; set MODEL_RUNNER_URL=http://modelrunner:8090 in .env to use it
+    profiles: [models]
     build: ./tools/modelrunner
     restart: unless-stopped
     read_only: true
@@ -128,6 +113,7 @@ services:
     ports: ["127.0.0.1:8081:8081"]
 
   analytics:
+    profiles: [analytics]
     <<: *go-service
     build: { context: ./backend, args: { SERVICE: analytics } }
     depends_on:
@@ -145,7 +131,6 @@ services:
     env_file: [.env] # carries LLM_*, EMBED_* (docs/SEARCH.md), MPESA_*, MPESA_ACTIVATION_FEE_KES and WALLET_LEAD_FEE_KES (docs/MPESA_INTEGRATION.md); all optional
     depends_on:
       db-init: { condition: service_completed_successfully }
-      minio-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       ingest: { condition: service_started }
       materializer: { condition: service_started }
@@ -157,13 +142,11 @@ services:
       INGEST_URL: http://ingest:8080
       ATTESTATION_PROVIDER: dev # NOT enforced; production requires play_integrity
       REQUIRE_VERIFIED_SELLER: "false" # production default is true; see docs/LISTINGS.md
-      S3_ENDPOINT: http://minio:9000
-      S3_BUCKET: sokofiti-captures
-      S3_ACCESS_KEY: sokofiti
-      S3_SECRET_KEY: sokofiti-dev-only
+      BLOB_DIR: /blobs # development image store; production uses S3_ENDPOINT (Cloudflare R2)
       SOKO_SIGNING_KEY: ${SOKO_SIGNING_KEY:?run `make init` first}
       JWT_SECRET: ${JWT_SECRET:?run `make init` first}
       OTP_PEPPER: ${OTP_PEPPER:?run `make init` first}
+    volumes: [blobs:/blobs]
     ports: ["127.0.0.1:8082:8082"]
 
   verifier:
@@ -172,23 +155,19 @@ services:
     env_file: [.env] # carries LLM_PROVIDERS and the LLM_<NAME>_* keys; see docs/LLM_PROVIDERS.md
     depends_on:
       db-init: { condition: service_completed_successfully }
-      minio-init: { condition: service_completed_successfully }
       redpanda-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       ingest: { condition: service_started }
-      modelrunner: { condition: service_started }
     environment:
       APP_ENV: development
       KAFKA_BROKERS: redpanda:9092
       DATABASE_URL: postgresql://root@cockroach:26257/sokofiti?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INGEST_URL: http://ingest:8080
-      MODEL_RUNNER_URL: http://modelrunner:8090
-      S3_ENDPOINT: http://minio:9000
-      S3_BUCKET: sokofiti-captures
-      S3_ACCESS_KEY: sokofiti
-      S3_SECRET_KEY: sokofiti-dev-only
+      MODEL_RUNNER_URL: ${MODEL_RUNNER_URL:-}
+      BLOB_DIR: /blobs # development image store; production uses S3_ENDPOINT (Cloudflare R2)
       SOKO_SIGNING_KEY: ${SOKO_SIGNING_KEY:?run `make init` first}
+    volumes: [blobs:/blobs]
     ports: ["127.0.0.1:8083:8083"]
 
   scheduler:
@@ -228,4 +207,4 @@ services:
       WALLET_HOURLY_INTERVAL: ${WALLET_HOURLY_INTERVAL:-1h}
     ports: ["127.0.0.1:8084:8084"]
 
-volumes: { cockroach-data: {}, redpanda-data: {}, clickhouse-data: {}, meili-data: {}, minio-data: {} }
+volumes: { cockroach-data: {}, redpanda-data: {}, clickhouse-data: {}, meili-data: {}, blobs: {} }

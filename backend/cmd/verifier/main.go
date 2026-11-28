@@ -28,8 +28,7 @@ func main() {
 	log := config.Logger("verifier")
 	die := func(msg string, err error) { log.Error(msg, "err", err); os.Exit(2) }
 
-	env, err := config.Required("DATABASE_URL", "REDIS_URL", "KAFKA_BROKERS", "INGEST_URL", "SOKO_SIGNING_KEY",
-		"S3_ENDPOINT", "S3_BUCKET", "S3_ACCESS_KEY", "S3_SECRET_KEY")
+	env, err := config.Required("DATABASE_URL", "REDIS_URL", "KAFKA_BROKERS", "INGEST_URL", "SOKO_SIGNING_KEY")
 	if err != nil {
 		die("config", err)
 	}
@@ -97,10 +96,14 @@ func main() {
 	if err != nil {
 		die("llm chain", err)
 	}
+	blobs, blobDesc, err := blob.Open(os.Getenv, production)
+	if err != nil {
+		die("config", err)
+	}
+	log.Info("image storage", "store", blobDesc)
 	svc := &verify.Service{
 		Pipeline: &verify.Pipeline{
-			Blobs: &blob.S3{Endpoint: env["S3_ENDPOINT"], Region: config.Default("S3_REGION", "us-east-1"), Bucket: env["S3_BUCKET"],
-				AccessKey: env["S3_ACCESS_KEY"], SecretKey: env["S3_SECRET_KEY"], Now: time.Now},
+			Blobs:  blobs,
 			Runner: runner, Enricher: chain, ClassNames: classNames, Log: log, Now: time.Now,
 		},
 		State: st,

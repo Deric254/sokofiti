@@ -57,7 +57,8 @@ Every failure after the nonce check **burns the nonce**: request a new one and r
 
 | Variable | Notes |
 |---|---|
-| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | MinIO locally; Cloudflare R2 in production (`S3_REGION=auto`). Create the bucket first. |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_REGION` | Production: Cloudflare R2 (`S3_REGION=auto`); create the bucket first. |
+| `BLOB_DIR` | Development and CI instead of the S3 variables (the compose stack sets `/blobs`). Set one of the two, never both; production refuses `BLOB_DIR`. |
 | `ATTESTATION_PROVIDER` | `dev` (default, **no real checking**, refused in production) or `play_integrity` |
 | `PLAY_PACKAGE_NAME`, `PLAY_SERVICE_ACCOUNT_FILE` | Google service-account JSON with Play Integrity access |
 | `PLAY_CERT_SHA256` | base64url SHA-256 of the app signing certificate; **required in production** |
