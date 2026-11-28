@@ -19,7 +19,7 @@ jobs:
         options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     defaults: { run: { working-directory: backend } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # runs-on is pinned (not ubuntu-latest): latest moved to Ubuntu 26.04, which has no postgresql-16 package.
       # No single Postgres image ships PostGIS (migration 0006) and pgvector (0007), so install both from apt.
       - name: PostgreSQL 16 with PostGIS, pgvector and pg_trgm
@@ -58,7 +58,7 @@ jobs:
     timeout-minutes: 45
     defaults: { run: { working-directory: mobile/packages/sokofiti_capture } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash ./tool/check_no_gallery.sh
       # pinned: an unpinned channel lets a new Flutter release fail CI on its own (it did, over a deprecation); bump deliberately
       - uses: subosito/flutter-action@v2
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with: { go-version: "1.22" }
       - uses: actions/setup-python@v5
