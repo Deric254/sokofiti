@@ -11,7 +11,7 @@ x-go-service: &go-service
 
 services:
   cockroach:
-    image: cockroachdb/cockroach:v24.3.4
+    image: cockroachdb/cockroach:v26.4.1
     command: start-single-node --insecure --listen-addr=0.0.0.0
     ports: ["127.0.0.1:26257:26257", "127.0.0.1:8088:8080"]
     volumes: [cockroach-data:/cockroach/cockroach-data]
@@ -22,7 +22,7 @@ services:
       retries: 20
 
   db-init:
-    image: cockroachdb/cockroach:v24.3.4
+    image: cockroachdb/cockroach:v26.4.1
     depends_on: { cockroach: { condition: service_healthy } }
     entrypoint: ["/cockroach/cockroach", "sql", "--insecure", "--host=cockroach", "-e", "CREATE DATABASE IF NOT EXISTS sokofiti"]
     restart: "no"
