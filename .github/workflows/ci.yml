@@ -38,7 +38,7 @@ jobs:
           sudo -u postgres psql -d sokofiti_test -c "CREATE EXTENSION postgis" -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_trgm"
       # go.sum lives in backend/, not the repo root, where setup-go looks by default: without this the module
       # cache never hits and every run re-downloads and recompiles all dependencies
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version: "1.22", cache-dependency-path: backend/go.sum }
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
@@ -72,7 +72,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version: "1.22" }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
