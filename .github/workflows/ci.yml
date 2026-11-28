@@ -1,8 +1,13 @@
 name: ci
 on: [push, pull_request]
+# a newer push to the same ref supersedes the run still in flight
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   backend:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     services:
       redis:
         image: redis:7
@@ -11,19 +16,26 @@ jobs:
     defaults: { run: { working-directory: backend } }
     steps:
       - uses: actions/checkout@v4
+      # runs-on is pinned (not ubuntu-latest): latest moved to Ubuntu 26.04, which has no postgresql-16 package.
       # No single Postgres image ships PostGIS (migration 0006) and pgvector (0007), so install both from apt.
       - name: PostgreSQL 16 with PostGIS, pgvector and pg_trgm
         working-directory: .
         run: |
           set -eux
+          # PGDG carries PostgreSQL 16 + PostGIS + pgvector for every supported Ubuntu release, so this
+          # step no longer depends on what the runner's own archive happens to package.
           sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-16 postgresql-16-postgis-3 postgresql-16-pgvector
           sudo service postgresql start
           until pg_isready -h localhost; do sleep 1; done
           sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'soko'" -c "CREATE DATABASE sokofiti_test"
           sudo -u postgres psql -d sokofiti_test -c "CREATE EXTENSION postgis" -c "CREATE EXTENSION vector" -c "CREATE EXTENSION pg_trgm"
+      # go.sum lives in backend/, not the repo root, where setup-go looks by default: without this the module
+      # cache never hits and every run re-downloads and recompiles all dependencies
       - uses: actions/setup-go@v5
-        with: { go-version: "1.22" }
+        with: { go-version: "1.22", cache-dependency-path: backend/go.sum }
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       # the api package alone takes minutes under -race; go test's default 10 minute limit is too close
@@ -38,7 +50,8 @@ jobs:
           TEST_REDIS_URL: redis://localhost:6379/0
 
   mobile:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults: { run: { working-directory: mobile/packages/sokofiti_capture } }
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +64,8 @@ jobs:
       - run: flutter test
 
   modelrunner:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

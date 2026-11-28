@@ -29,10 +29,13 @@ CaptureFlow _flow(List<String> log, {double accuracy = 12, int uploadStatus = 20
     }
     if (req.url.path == '/v1/listings/upload') {
       log.add('body:${req.headers['content-type']!.split(';').first}');
+      // The multipart body carries raw JPEG bytes, which are not valid UTF-8: Request.body decodes as
+      // UTF-8 when there is no charset and throws on them. latin1 maps every byte, so it never fails.
+      final body = latin1.decode(req.bodyBytes);
       for (final f in <String>['nonce', 'attestation_token', 'sensor_hash', 'exif_timestamp', 'lat', 'lng', 'accuracy_m']) {
-        expect(req.body.contains('name="$f"'), isTrue, reason: 'missing field $f');
+        expect(body.contains('name="$f"'), isTrue, reason: 'missing field $f');
       }
-      expect(req.body.contains('name="image"; filename="capture.jpg"'), isTrue);
+      expect(body.contains('name="image"; filename="capture.jpg"'), isTrue);
       return http.Response(uploadBody, uploadStatus);
     }
     return http.Response('{}', 404);
