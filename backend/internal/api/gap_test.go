@@ -355,7 +355,9 @@ func TestOnlyOneReplicaComputesAWindow(t *testing.T) {
 	}
 	a, b := h.gapJob(m.area), h.gapJob(m.area)
 	a.Claim, b.Claim = claim, claim
-	fixed := time.Now()
+	// Start of a 15 minute window, so fixed and fixed+1m are always in the same window. With time.Now() the
+	// second replica landed in the next window one minute in fifteen, claimed it too and the test failed at random.
+	fixed := time.Now().UTC().Truncate(15 * time.Minute)
 	a.Now, b.Now = func() time.Time { return fixed }, func() time.Time { return fixed.Add(time.Minute) }
 	r1, _ := a.RunOnce(context.Background())
 	r2, _ := b.RunOnce(context.Background())

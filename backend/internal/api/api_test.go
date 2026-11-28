@@ -161,6 +161,14 @@ func newHarness(t *testing.T) *harness {
 	if err := st.Migrate(ctx, migrations.FS); err != nil {
 		t.Fatal(err)
 	}
+	// The gap tables survive between tests (the other tables are dropped), and LatestGaps reads the newest snapshot
+	// of all areas, so a snapshot left by an earlier test could hide this test's own. Start each test empty.
+	if _, err := st.DB.Exec(`DELETE FROM gap_snapshots`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(`DELETE FROM gap_alerts`); err != nil {
+		t.Fatal(err)
+	}
 	opt, _ := redis.ParseURL(redisURL)
 	rdb := redis.NewClient(opt)
 	t.Cleanup(func() { rdb.Close() })

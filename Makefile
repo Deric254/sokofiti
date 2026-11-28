@@ -1,4 +1,4 @@
-.PHONY: init up down test vet demo signup test-models
+.PHONY: init up down test vet demo signup test-models tunnel
 
 init: ## Generate dev signing keys and secrets into .env (once)
 	@test ! -f .env || { echo ".env exists; delete it to regenerate"; exit 1; }
@@ -38,3 +38,8 @@ signup: ## Sign up through the public API (dev: the OTP is printed in the api lo
 	read -p "Code: " C; read -p "Name: " N; \
 	curl -fsS -XPOST localhost:8082/v1/auth/signup -H 'Content-Type: application/json' \
 	  -d "{\"phone\":\"$$P\",\"code\":\"$$C\",\"display_name\":\"$$N\",\"accept_terms\":true}"; echo
+
+tunnel: ## Expose the local API on a free public https URL for live phone testing (needs cloudflared; see docs/LIVE_TEST.md)
+	@command -v cloudflared >/dev/null || { echo "cloudflared not found. Install it first: see docs/LIVE_TEST.md"; exit 1; }
+	@curl -fsS localhost:8082/healthz >/dev/null 2>&1 || echo "note: the API did not answer on :8082; run 'make up' first"
+	cloudflared tunnel --url http://localhost:8082

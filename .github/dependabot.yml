@@ -1,0 +1,10 @@
+# Dependency updates arrive as reviewable pull requests (CI runs on each) instead of as surprise breakage.
+version: 2
+updates:
+  - { package-ecosystem: github-actions, directory: "/", schedule: { interval: weekly } }
+  - { package-ecosystem: gomod, directory: "/backend", schedule: { interval: weekly }, groups: { go-minor-patch: { update-types: [minor, patch] } } }
+  - { package-ecosystem: docker, directory: "/backend", schedule: { interval: weekly } }
+  - { package-ecosystem: docker, directory: "/tools/modelrunner", schedule: { interval: weekly } }
+  - { package-ecosystem: docker-compose, directory: "/", schedule: { interval: weekly } }
+  - { package-ecosystem: pip, directory: "/tools/modelrunner", schedule: { interval: weekly } }
+  - { package-ecosystem: pub, directory: "/mobile/packages/sokofiti_capture", schedule: { interval: weekly } }
