@@ -1,5 +1,0 @@
-.env
-*.log
-/bin/
-tunnel-url.txt
-init.err
