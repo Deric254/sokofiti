@@ -24,9 +24,9 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/0
     defaults: { run: { working-directory: backend } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # go.sum lives in backend/, not the repo root, where setup-go looks by default
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
       # cheap checks first: a formatting or vet failure no longer waits on the Postgres install
       - run: test -z "$(gofmt -l .)"
