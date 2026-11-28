@@ -4,12 +4,14 @@ name: smoke
 on:
   push: { branches: [main] }
   pull_request:
+    paths: ["backend/**", "tools/modelrunner/**", "docker-compose.yml", "scripts/**", "Makefile", ".github/workflows/smoke.yml"]
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * *" # nightly, 06:00 Nairobi: catches upstream drift (images, runner, packages) before you do
+permissions: { contents: read }
 concurrency:
-  group: smoke-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   smoke:
     runs-on: ubuntu-24.04
@@ -17,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: { go-version: "1.22", cache-dependency-path: backend/go.sum }
+        with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
       - run: make init
       # push/PR: the core path (api and everything it depends on). Nightly and manual runs add the scheduler,
       # analytics (ClickHouse) and the model runner. The verifier is left out because it needs LLM keys.
