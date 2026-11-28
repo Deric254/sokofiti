@@ -113,6 +113,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/payments/mpesa/callback/{token}", s.mpesaCallback)
 	mux.HandleFunc("POST /v1/wallet/lock", s.internal(s.walletLockFee))
 
+	mux.HandleFunc("GET /v1/insights/gaps", s.internal(s.insightsGaps))
+	mux.HandleFunc("GET /v1/insights/gaps/history", s.internal(s.insightsGapHistory))
+	mux.HandleFunc("GET /v1/insights/alerts", s.internal(s.insightsAlerts))
+	mux.HandleFunc("GET /v1/insights/deficit", s.internal(s.insightsDeficit))
+
 	mux.HandleFunc("PUT /v1/listings/{id}/stock", s.authed(s.setListingStock))
 	mux.HandleFunc("GET /v1/sales", s.authed(s.listSales))
 	mux.HandleFunc("POST /v1/sales/{id}/assign", s.authed(s.assignSale))

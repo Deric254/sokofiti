@@ -1,6 +1,6 @@
 // Command scheduler runs periodic platform jobs: expiring listings whose term has ended and keeping
 // listing embeddings current for semantic search, and the wallet jobs (payment reconciliation, releasing
-// unclaimed lead-fee holds, the ledger invariant check) and the eTIMS invoicing job.
+// unclaimed lead-fee holds, the ledger invariant check) the eTIMS invoicing job, and the supply-demand gap engine.
 // Safe to run several replicas.
 package main
 
@@ -19,6 +19,7 @@ import (
 	"github.com/dericbi/sokofiti/backend/internal/embed"
 	"github.com/dericbi/sokofiti/backend/internal/emit"
 	"github.com/dericbi/sokofiti/backend/internal/etims"
+	"github.com/dericbi/sokofiti/backend/internal/gap"
 	"github.com/dericbi/sokofiti/backend/internal/indexer"
 	"github.com/dericbi/sokofiti/backend/internal/invoicing"
 	"github.com/dericbi/sokofiti/backend/internal/lifecycle"
@@ -116,6 +117,15 @@ func main() {
 	} else {
 		log.Warn("ETIMS_INTEGRATOR_* unset: invoices are queued but not sent")
 	}
+	gapCfg := gap.DefaultConfig()
+	var gapErr error
+	if gapCfg.AlertIndex, gapErr = strconv.ParseFloat(config.Default("GAP_ALERT_INDEX", "0.7"), 64); gapErr != nil || gapCfg.AlertIndex <= -1 || gapCfg.AlertIndex >= 1 {
+		die("config: GAP_ALERT_INDEX must be a number between -1 and 1", os.ErrInvalid)
+	}
+	if gapCfg.AlertDemand, gapErr = strconv.Atoi(config.Default("GAP_ALERT_DEMAND", "50")); gapErr != nil || gapCfg.AlertDemand < 0 {
+		die("config: GAP_ALERT_DEMAND must be a non-negative whole number", os.ErrInvalid)
+	}
+	go (&gap.Service{State: st, Emitter: emitter, Claim: claim, Log: log, Now: time.Now, Cfg: gapCfg}).Run(ctx)
 	go (&wallet.Service{State: st, Gateway: gateway, Emitter: emitter, Claim: claim, Log: log, Now: time.Now,
 		QueryGap: 1100 * time.Millisecond}).Run(ctx, releaseEvery, hourlyEvery)
 	go func() {

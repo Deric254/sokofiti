@@ -406,8 +406,12 @@ func TestPaymentsAreVisibleOnlyToTheirOwner(t *testing.T) {
 	h.wantStatus(h.do("GET", "/v1/payments/"+event.NewUUID(), access, nil), 404, "unknown")
 	h.wantStatus(h.do("GET", "/v1/payments/nope", access, nil), 400, "bad id")
 	h.wantStatus(h.do("GET", "/v1/payments/"+payment, "", nil), 401, "anonymous")
-	if body := fmt.Sprint(h.do("GET", "/v1/payments/"+payment, access, nil).Body); strings.Contains(body, "254") || strings.Contains(body, "ws_CO") {
-		t.Fatalf("the payer's number and Safaricom's ids stay server-side: %s", body)
+	phone := strings.TrimPrefix(dig(h.do("GET", "/v1/users/me", access, nil).Body, "user", "phone").(string), "+")
+	body := fmt.Sprint(h.do("GET", "/v1/payments/"+payment, access, nil).Body)
+	for _, leak := range []string{phone, "ws_CO", "msisdn", "checkout"} { // (not "254": a random UUID can contain it)
+		if strings.Contains(body, leak) {
+			t.Fatalf("the payer's number and Safaricom's ids stay server-side; found %q in %s", leak, body)
+		}
 	}
 }
 

@@ -80,6 +80,10 @@ func reduce(e event.Event) ([]Stmt, error) {
 		}, nil
 	case "discount.unlocked":
 		return discountUnlocked(e)
+	case "gap.alert_triggered":
+		return gapAlertTriggered(e)
+	case "gap.alert_resolved":
+		return gapAlertResolved(e)
 	case "sale.recorded":
 		return saleRecorded(e)
 	case "sale.assigned":

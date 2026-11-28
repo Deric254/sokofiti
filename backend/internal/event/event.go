@@ -41,6 +41,7 @@ var Types = set(
 	"boost.purchased",
 	"bulk_intent.created", "bulk_pledge.created", "bulk_bid.created", "bulk_bid.accepted",
 	"deck.assembled",
+	"gap.alert_triggered", "gap.alert_resolved",
 )
 
 var roles = set("buyer", "seller", "corporate", "admin", "system")

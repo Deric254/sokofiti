@@ -18,7 +18,7 @@ vet:
 	cd backend && gofmt -l . | (! grep .) && go vet ./...
 
 test: vet ## Unit tests; set TEST_DATABASE_URL and TEST_REDIS_URL to include integration tests
-	cd backend && go test -p 1 -race -count=1 ./...  # -p 1: integration tests share one database
+	cd backend && go test -p 1 -race -count=1 -timeout 25m ./...  # -p 1: integration tests share one database
 
 demo: ## Post a signed event and read the derived state back
 	@set -a; . ./.env; set +a; \

@@ -127,6 +127,18 @@ services:
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?run `make init` first}
     ports: ["127.0.0.1:8081:8081"]
 
+  analytics:
+    <<: *go-service
+    build: { context: ./backend, args: { SERVICE: analytics } }
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      redpanda-init: { condition: service_completed_successfully }
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DATABASE: sokofiti
+    ports: ["127.0.0.1:8085:8085"]
+
   api:
     <<: *go-service
     build: { context: ./backend, args: { SERVICE: api } }
@@ -210,6 +222,8 @@ services:
       ETIMS_INTEGRATOR_API_KEY: ${ETIMS_INTEGRATOR_API_KEY:-}
       ETIMS_TAX_RATE: ${ETIMS_TAX_RATE:-16}
       ETIMS_FLUSH_INTERVAL: ${ETIMS_FLUSH_INTERVAL:-60s}
+      GAP_ALERT_INDEX: ${GAP_ALERT_INDEX:-0.7}
+      GAP_ALERT_DEMAND: ${GAP_ALERT_DEMAND:-50}
       WALLET_RELEASE_INTERVAL: ${WALLET_RELEASE_INTERVAL:-5m}
       WALLET_HOURLY_INTERVAL: ${WALLET_HOURLY_INTERVAL:-1h}
     ports: ["127.0.0.1:8084:8084"]

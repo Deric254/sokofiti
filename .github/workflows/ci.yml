@@ -15,6 +15,7 @@ jobs:
       - name: PostgreSQL 16 with PostGIS, pgvector and pg_trgm
         working-directory: .
         run: |
+          set -eux
           sudo apt-get update
           sudo apt-get install -y postgresql-16 postgresql-16-postgis-3 postgresql-16-pgvector
           sudo service postgresql start
@@ -25,7 +26,8 @@ jobs:
         with: { go-version: "1.22" }
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
-      - run: go test -p 1 -race -count=1 ./...
+      # the api package alone takes minutes under -race; go test's default 10 minute limit is too close
+      - run: go test -p 1 -race -count=1 -timeout 25m ./...
         env:
           TEST_DATABASE_URL: postgres://postgres:soko@localhost:5432/sokofiti_test?sslmode=disable
           TEST_REDIS_URL: redis://localhost:6379/0
@@ -41,8 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash ./tool/check_no_gallery.sh
+      # pinned: an unpinned channel lets a new Flutter release fail CI on its own (it did, over a deprecation); bump deliberately
       - uses: subosito/flutter-action@v2
-        with: { channel: stable, cache: true }
+        with: { channel: stable, flutter-version: 3.32.x, cache: true }
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test

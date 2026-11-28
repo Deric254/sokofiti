@@ -80,6 +80,17 @@ Full rules, privacy and performance: [DECK.md](DECK.md).
 | `GET /v1/me/interested` | live listings swiped right, newest first |
 | `PATCH /v1/users/me` | now also accepts `radius_m` |
 
+## Insights (platform owner) 🔑
+
+Header `X-Internal-Token: <INTERNAL_API_TOKEN>`; 404 without it. Method, formula and privacy rules: [GAP_ENGINE.md](GAP_ENGINE.md).
+
+| Method & path | Notes |
+|---|---|
+| `GET /v1/insights/gaps` | `?area=&category=&price_bracket=&min_gap_index=&min_demand=&limit=` -> `{computed_at, gaps[{area, center, category, price_bracket, searches, swipes, intents, supply, demand, gap, gap_index, trend, recommendation}]}` |
+| `GET /v1/insights/gaps/history` | `?area=&category=` (required) `&price_bracket=any&days=7` -> `{points[]}` |
+| `GET /v1/insights/alerts` | `?status=open\|resolved&limit=` -> `{alerts[]}` |
+| `GET /v1/insights/deficit` | `?days=7&area=&min_users=3&limit=100&format=json\|csv`: searches with no results, only those at least 3 different buyers made |
+
 ## Sales, stock and invoices 🔒
 
 Flow, rules and the invoice state machine: [ETIMS_INTEGRATION.md](ETIMS_INTEGRATION.md).
