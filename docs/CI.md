@@ -10,7 +10,7 @@
 
 Nothing is filtered by path: every PR runs every check. A skipped workflow reports no status, so a path-filtered check can never be
 required, and a change in one place (a compose edit, a base image) can break another. The checks are fast enough to run always.
-The backend tests run against a Postgres image built from `.github/postgres` (PostGIS plus pgvector), cached between runs.
+The backend tests run against a Postgres image built from `.github/postgres` (PostGIS plus pgvector, installed on the official `postgres:16-bookworm` image because the `postgis/postgis` tag sits on Debian bullseye, whose pgdg apt repo is gone), cached between runs.
 
 Nightly runs (03:30 and 03:00 UTC, 06:30 and 06:00 in Nairobi) catch upstream drift (a new runner image, a floating
 Docker tag, a new package release) the next morning. GitHub emails you when a scheduled run fails.
