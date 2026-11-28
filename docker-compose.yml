@@ -59,7 +59,7 @@ services:
       retries: 20
 
   meilisearch:
-    image: getmeili/meilisearch:v1.11
+    image: getmeili/meilisearch:v1.58
     environment: { MEILI_ENV: development }
     ports: ["127.0.0.1:7700:7700"]
     volumes: [meili-data:/meili_data]
