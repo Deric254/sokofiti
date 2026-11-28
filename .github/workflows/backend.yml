@@ -2,7 +2,6 @@ name: backend
 on:
   push: { branches: [main] }
   pull_request:
-    paths: ["backend/**", ".github/workflows/backend.yml"]
   schedule:
     - cron: "30 3 * * *" # nightly: a runner or dependency change shows up the next morning, not at your next push
 permissions: { contents: read }

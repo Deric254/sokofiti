@@ -1,4 +1,4 @@
-.PHONY: init up up-all down test vet demo signup test-models tunnel
+.PHONY: init up up-all down test vet check demo signup test-models tunnel
 
 init: ## Generate dev signing keys and secrets into .env (once)
 	@test ! -f .env || { echo ".env exists; delete it to regenerate"; exit 1; }
@@ -19,6 +19,10 @@ down:
 
 vet:
 	cd backend && gofmt -l . | (! grep .) && go vet ./...
+
+check: vet ## Fast pre-push gate: format, vet, image pins and unit tests (no database needed)
+	bash scripts/check_images.sh --static
+	cd backend && go test -count=1 -timeout 10m ./...
 
 test: vet ## Unit tests; set TEST_DATABASE_URL and TEST_REDIS_URL to include integration tests
 	cd backend && go test -p 1 -race -count=1 -timeout 25m ./...  # -p 1: integration tests share one database
