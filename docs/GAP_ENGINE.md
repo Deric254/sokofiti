@@ -59,5 +59,5 @@ All answer only to `X-Internal-Token: <INTERNAL_API_TOKEN>`; without a token con
 ## Not verified
 
 - The thresholds (0.7, 50, 5), the 5.5 km area size and the price brackets are the spec's or reasonable defaults; none has been tuned on real searches. With real volumes expect to adjust them.
-- The queries (`DISTINCT ON`, JSON paths, PostGIS casts) are tested on PostgreSQL only, not CockroachDB.
+- The queries (`DISTINCT ON`, JSON paths, PostGIS casts) are tested on PostgreSQL, the only supported database.
 - Cost at scale is unmeasured: each run scans a week of `search_log` and `swipes`. Fine for an MVP; at volume, precompute into ClickHouse or add partial indexes.

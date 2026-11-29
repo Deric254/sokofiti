@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -178,8 +179,25 @@ func NewUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
+// DeterministicID derives an event id from the business identity of what happened (for example the M-Pesa
+// receipt of a payment), so delivering the same fact twice produces the same event id and the second is a
+// no-op everywhere downstream. The result is a valid lowercase v4-shaped UUID.
+func DeterministicID(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s|", len(p), p) // length-prefixed: ("ab","c") and ("a","bc") differ
+	}
+	b := h.Sum(nil)[:16]
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
 // Option customises an event built by Build.
 type Option func(*Event)
+
+// WithID fixes the event id (see DeterministicID). The id must be a valid UUID.
+func WithID(id string) Option { return func(e *Event) { e.ID = id } }
 
 func WithGeo(g Geo) Option     { return func(e *Event) { e.Geo = &g } }
 func WithProof(p Proof) Option { return func(e *Event) { e.Proof = &p } }

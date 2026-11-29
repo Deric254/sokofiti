@@ -58,4 +58,4 @@ Both providers must serve the same model; vectors from different models are neve
 - Parser accuracy ("> 90 % of queries parsed to attributes") cannot be measured without real queries and a live provider.
 - No live Hugging Face or Cloudflare call has been made; both adapters are tested against fakes of their documented response shapes.
 - Latency (spec: under 500 ms), measured with 20,000 listings and a stand-in embedder: vector path 25-170 ms (2 km / 10 km radius). The text fallback is 8-35 ms at 2 km but **110-750 ms at 10 km when about 16,000 listings all match** (the upper end on a single slow vCPU), so on weak hardware that one worst case can exceed the 500 ms target; it is a path that only runs when embeddings are unavailable, and CI only guards it against a lost index (1.5 s). A cold query also pays for the parser and embedding provider calls, bounded at 1.5 s; cached queries do not.
-- pgvector (`<=>`), `pg_trgm` and spatial queries are verified on PostgreSQL only, not CockroachDB.
+- pgvector (`<=>`), `pg_trgm` and spatial queries are verified on PostgreSQL, the only supported database.

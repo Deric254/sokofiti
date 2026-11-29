@@ -252,7 +252,7 @@ func (s *Server) startPayment(w http.ResponseWriter, r *http.Request, p principa
 		unavailable(w, "we could not record the payment; if you are asked to pay, wait a few minutes and check your balance")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), eventID, applyTimeout) {
+	if !s.Store.Applied(r.Context(), eventID) {
 		// not an error: the id is returned and the payment can be polled
 		s.Log.Warn("payment not yet applied", "payment", paymentID)
 	}
@@ -429,7 +429,8 @@ func (s *Server) mpesaCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := s.Emitter.Emit(ctx, "payment.completed", s.systemActor(), subject, map[string]any{
-			"payment_id": pay.ID, "purpose": pay.Purpose, "trans_id": cb.Receipt}); err != nil {
+			"payment_id": pay.ID, "purpose": pay.Purpose, "trans_id": cb.Receipt},
+			event.WithID(event.DeterministicID("payment.completed", pay.ID, cb.Receipt))); err != nil { // a redelivered callback is the same event
 			s.Log.Error("emit payment.completed", "payment", pay.ID, "err", err)
 			unavailable(w, "try again")
 			return
@@ -442,7 +443,8 @@ func (s *Server) mpesaCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.Emitter.Emit(ctx, "payment.failed", s.systemActor(), subject, map[string]any{
-		"payment_id": pay.ID, "reason": mpesa.FailureReason(cb.ResultCode, cb.ResultDesc), "result_code": cb.ResultCode}); err != nil {
+		"payment_id": pay.ID, "reason": mpesa.FailureReason(cb.ResultCode, cb.ResultDesc), "result_code": cb.ResultCode},
+		event.WithID(event.DeterministicID("payment.failed", pay.ID, fmt.Sprint(cb.ResultCode)))); err != nil {
 		s.Log.Error("emit payment.failed", "payment", pay.ID, "err", err)
 		unavailable(w, "try again")
 		return
@@ -464,7 +466,9 @@ func (s *Server) unmatched(ctx context.Context, w http.ResponseWriter, cb stkCal
 		payload["msisdn"] = cb.MSISDN
 	}
 	s.Log.Error("unmatched m-pesa callback", "reason", reason, "checkout", cb.CheckoutRequestID, "result", cb.ResultCode)
-	if _, err := s.Emitter.Emit(ctx, "payment.unmatched", s.systemActor(), event.Subject{ID: event.NewUUID(), Type: "checkout"}, payload); err != nil {
+	if _, err := s.Emitter.Emit(ctx, "payment.unmatched", s.systemActor(),
+		event.Subject{ID: event.DeterministicID("checkout", cb.CheckoutRequestID), Type: "checkout"}, payload,
+		event.WithID(event.DeterministicID("payment.unmatched", cb.CheckoutRequestID, reason, cb.Receipt))); err != nil {
 		s.Log.Error("emit payment.unmatched", "checkout", cb.CheckoutRequestID, "err", err)
 		unavailable(w, "try again")
 		return
@@ -574,7 +578,7 @@ func (s *Server) walletLockFee(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if !s.Store.WaitApplied(ctx, id, applyTimeout) {
+		if !s.Store.Applied(ctx, id) {
 			return errors.New("wallet.lock not applied in time")
 		}
 		if lock, err = s.Store.LockByID(ctx, id); errors.Is(err, materialize.ErrNotFound) {
@@ -646,7 +650,7 @@ func (s *Server) settleLock(w http.ResponseWriter, r *http.Request, kind string)
 		if err != nil {
 			return err
 		}
-		if !s.Store.WaitApplied(ctx, id, applyTimeout) {
+		if !s.Store.Applied(ctx, id) {
 			return errors.New("wallet." + kind + " not applied in time")
 		}
 		lock, err = s.Store.LockByID(ctx, lock.ID)

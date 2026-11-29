@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"github.com/dericbi/sokofiti/backend/internal/store"
 	"math"
@@ -373,22 +374,23 @@ func TestOnlyLiveListingsAreDealtOrSwipeable(t *testing.T) {
 
 func TestSpatialIndexIsUsableForTheRadiusQuery(t *testing.T) {
 	h := newHarness(t)
-	tx, err := h.st.DB.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	_, _ = tx.Exec(`SET LOCAL enable_seqscan = off`)
-	rows, err := tx.Query(`EXPLAIN SELECT id FROM listings WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint(36.8, -1.2), 4326)::GEOGRAPHY, 2000)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
 	var plan strings.Builder
-	for rows.Next() {
-		var line string
-		_ = rows.Scan(&line)
-		plan.WriteString(line + "\n")
+	err := h.st.WithTx(context.Background(), store.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true}, func(ctx context.Context, tx *sql.Tx) error {
+		_, _ = tx.Exec(`SET LOCAL enable_seqscan = off`)
+		rows, err := tx.Query(`EXPLAIN SELECT id FROM listings WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint(36.8, -1.2), 4326)::GEOGRAPHY, 2000)`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var line string
+			_ = rows.Scan(&line)
+			plan.WriteString(line + "\n")
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !strings.Contains(plan.String(), "listings_location_gix") {
 		t.Fatalf("the radius query cannot use the spatial index:\n%s", plan.String())

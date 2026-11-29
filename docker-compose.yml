@@ -1,4 +1,5 @@
-# Local development stack. Ports bind to 127.0.0.1 only. CockroachDB runs insecure: DEV ONLY.
+# Local development stack. Ports bind to 127.0.0.1 only. Single-node Redpanda and the password in .env are DEV ONLY;
+# the database settings (infra/postgres) are the production durability settings.
 name: sokofiti
 
 x-go-service: &go-service
@@ -10,22 +11,20 @@ x-go-service: &go-service
   security_opt: ["no-new-privileges:true"]
 
 services:
-  cockroach:
-    image: cockroachdb/cockroach:v24.3.4
-    command: start-single-node --insecure --listen-addr=0.0.0.0
-    ports: ["127.0.0.1:26257:26257", "127.0.0.1:8088:8080"]
-    volumes: [cockroach-data:/cockroach/cockroach-data]
+  postgres: # the one system of record (PostgreSQL 16 + PostGIS + pgvector + pg_trgm); WAL is archived to the walarchive volume
+    build: ./infra/postgres
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run `make init` first}
+      POSTGRES_DB: sokofiti
+    ports: ["127.0.0.1:5432:5432"]
+    shm_size: 256mb
+    volumes: [pgdata:/var/lib/postgresql/data, walarchive:/wal-archive]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health?ready=1"]
+      # TCP on 127.0.0.1 only answers once the real server is up, not the temporary init server
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d sokofiti"]
       interval: 5s
       timeout: 3s
       retries: 20
-
-  db-init:
-    image: cockroachdb/cockroach:v24.3.4
-    depends_on: { cockroach: { condition: service_healthy } }
-    entrypoint: ["/cockroach/cockroach", "sql", "--insecure", "--host=cockroach", "-e", "CREATE DATABASE IF NOT EXISTS sokofiti"]
-    restart: "no"
 
   redpanda:
     image: redpandadata/redpanda:v24.3.7
@@ -41,10 +40,11 @@ services:
       timeout: 5s
       retries: 20
 
-  redpanda-init:
+  redpanda-init: # DEV ONLY: one broker means replication 1. Production runs 3 brokers with KAFKA_REPLICATION=3 KAFKA_MIN_ISR=2 (docs/ACID.md)
     image: redpandadata/redpanda:v24.3.7
     depends_on: { redpanda: { condition: service_healthy } }
-    entrypoint: ["/bin/sh", "-c", "rpk topic create events events.dlq -p 6 -r 1 -X brokers=redpanda:9092 || rpk topic describe events -X brokers=redpanda:9092 >/dev/null"]
+    environment: { KAFKA_REPLICATION: "${KAFKA_REPLICATION:-1}", KAFKA_MIN_ISR: "${KAFKA_MIN_ISR:-1}" }
+    entrypoint: ["/bin/sh", "-c", "rpk topic create events events.dlq -p 6 -r $$KAFKA_REPLICATION -c min.insync.replicas=$$KAFKA_MIN_ISR -X brokers=redpanda:9092 || rpk topic describe events -X brokers=redpanda:9092 >/dev/null"]
     restart: "no"
 
   clickhouse:
@@ -73,7 +73,9 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # AOF with fsync every second: sessions, OTPs and nonces survive a restart; a crash loses at most one second.
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: [redis-data:/data]
     ports: ["127.0.0.1:6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -104,11 +106,11 @@ services:
     <<: *go-service
     build: { context: ./backend, args: { SERVICE: materializer } }
     depends_on:
-      db-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
       redpanda-init: { condition: service_completed_successfully }
     environment:
       KAFKA_BROKERS: redpanda:9092
-      DATABASE_URL: postgresql://root@cockroach:26257/sokofiti?sslmode=disable
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/sokofiti?sslmode=disable
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?run `make init` first}
     ports: ["127.0.0.1:8081:8081"]
 
@@ -130,14 +132,14 @@ services:
     build: { context: ./backend, args: { SERVICE: api } }
     env_file: [.env] # carries LLM_*, EMBED_* (docs/SEARCH.md), MPESA_*, MPESA_ACTIVATION_FEE_KES and WALLET_LEAD_FEE_KES (docs/MPESA_INTEGRATION.md); all optional
     depends_on:
-      db-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       ingest: { condition: service_started }
       materializer: { condition: service_started }
     environment:
       APP_ENV: development
       SMS_PROVIDER: log # prints OTP codes to `docker compose logs api`; production refuses this value
-      DATABASE_URL: postgresql://root@cockroach:26257/sokofiti?sslmode=disable
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/sokofiti?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INGEST_URL: http://ingest:8080
       ATTESTATION_PROVIDER: dev # NOT enforced; production requires play_integrity
@@ -154,14 +156,14 @@ services:
     build: { context: ./backend, args: { SERVICE: verifier } }
     env_file: [.env] # carries LLM_PROVIDERS and the LLM_<NAME>_* keys; see docs/LLM_PROVIDERS.md
     depends_on:
-      db-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
       redpanda-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       ingest: { condition: service_started }
     environment:
       APP_ENV: development
       KAFKA_BROKERS: redpanda:9092
-      DATABASE_URL: postgresql://root@cockroach:26257/sokofiti?sslmode=disable
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/sokofiti?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INGEST_URL: http://ingest:8080
       MODEL_RUNNER_URL: ${MODEL_RUNNER_URL:-}
@@ -174,11 +176,11 @@ services:
     <<: *go-service
     build: { context: ./backend, args: { SERVICE: scheduler } }
     depends_on:
-      db-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       ingest: { condition: service_started }
     environment:
-      DATABASE_URL: postgresql://root@cockroach:26257/sokofiti?sslmode=disable
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/sokofiti?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       INGEST_URL: http://ingest:8080
       SOKO_SIGNING_KEY: ${SOKO_SIGNING_KEY:?run `make init` first}
@@ -207,4 +209,4 @@ services:
       WALLET_HOURLY_INTERVAL: ${WALLET_HOURLY_INTERVAL:-1h}
     ports: ["127.0.0.1:8084:8084"]
 
-volumes: { cockroach-data: {}, redpanda-data: {}, clickhouse-data: {}, meili-data: {}, blobs: {} }
+volumes: { pgdata: {}, walarchive: {}, redis-data: {}, redpanda-data: {}, clickhouse-data: {}, meili-data: {}, blobs: {} }

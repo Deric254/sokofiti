@@ -69,7 +69,7 @@ func (s *Server) setListingStock(w http.ResponseWriter, r *http.Request, p princ
 		unavailable(w, "could not save right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}
@@ -181,7 +181,7 @@ func (s *Server) assignSale(w http.ResponseWriter, r *http.Request, p principal)
 		unavailable(w, "could not save right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), eid, applyTimeout) {
+	if !s.Store.Applied(r.Context(), eid) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}
@@ -273,7 +273,7 @@ func (s *Server) retryInvoice(w http.ResponseWriter, r *http.Request, p principa
 		unavailable(w, "could not save right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), eid, applyTimeout) {
+	if !s.Store.Applied(r.Context(), eid) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}
@@ -391,16 +391,17 @@ func (s *Server) c2bConfirmation(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		paidAt = s.Now()
 	}
-	saleID := event.NewUUID()
+	saleID := event.DeterministicID("sale", in.TransID) // the receipt is the identity: a redelivery is the same sale
 	payload := map[string]any{"sale_id": saleID, "trans_id": in.TransID, "amount_cents": cents, "bill_ref": bill, "business_shortcode": till,
 		"msisdn": looseString(in.MSISDN), "payer_name": strings.TrimSpace(strings.Join(strings.Fields(in.FirstName+" "+in.MiddleName+" "+in.LastName), " ")), "paid_at": paidAt}
 	if sellerID != "" {
 		payload["seller_id"] = sellerID
 	}
 	if listingID != "" {
-		payload["listing_id"], payload["invoice_id"] = listingID, event.NewUUID()
+		payload["listing_id"], payload["invoice_id"] = listingID, event.DeterministicID("invoice", in.TransID)
 	}
-	if _, err := s.Emitter.Emit(ctx, "sale.recorded", s.systemActor(), event.Subject{ID: saleID, Type: "sale"}, payload); err != nil {
+	if _, err := s.Emitter.Emit(ctx, "sale.recorded", s.systemActor(), event.Subject{ID: saleID, Type: "sale"}, payload,
+		event.WithID(event.DeterministicID("sale.recorded", in.TransID))); err != nil {
 		s.Log.Error("emit sale.recorded", "trans", in.TransID, "err", err)
 		unavailable(w, "try again") // not acknowledged: Safaricom may deliver it again
 		return

@@ -222,7 +222,9 @@ func TestVerdictIsFinalAndCapturesArePrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.awaitStatus(access, id, "rejected")
-	if _, err := h.st.DB.Exec(`UPDATE captures SET status = 'verified' WHERE id = $1`, id); err != nil {
+	// Rewriting a rejected capture back to verified is an illegal transition the database now refuses (captures_guard),
+	// so this setup step switches triggers off for its own transaction: the test is simulating tampering.
+	if _, err := h.st.DB.Exec(`SET LOCAL session_replication_role = replica; UPDATE captures SET status = 'verified' WHERE id = '` + id + `'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.verify.Handle(context.Background(), nil, accepted); err != nil { // verified is final: skipped

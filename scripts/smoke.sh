@@ -78,4 +78,21 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -XPOST "$API/v1/auth/refresh" -H '
 [ "$code" = "200" ] || fail "refresh answered $code, want 200"
 echo "ok: signup, /me and refresh"
 
+step "every event reached the log (outbox drained) and no event was refused"
+pg() { docker compose exec -T postgres psql -U postgres -d sokofiti -Atc "$1"; }
+left=""
+for _ in $(seq 1 30); do
+  left=$(pg "SELECT count(*) FROM outbox WHERE sent_at IS NULL AND dead_at IS NULL" | tr -d '[:space:]')
+  [ "$left" = "0" ] && break
+  sleep 1
+done
+[ "$left" = "0" ] || fail "$left outbox event(s) were never published to the log"
+dead=$(pg "SELECT count(*) FROM outbox WHERE dead_at IS NOT NULL" | tr -d '[:space:]')
+[ "$dead" = "0" ] || fail "$dead outbox event(s) were refused by ingest (see: SELECT id, last_error FROM outbox WHERE dead_at IS NOT NULL)"
+echo "ok: outbox drained"
+
+step "database invariants hold"
+( cd backend && DATABASE_URL="postgres://postgres:${POSTGRES_PASSWORD}@localhost:5432/sokofiti?sslmode=disable" go run ./cmd/sokotool invariants ) \
+  || fail "the invariant checker reported violations (output above)"
+
 echo "SMOKE PASS"

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"strconv"
 	"time"
 
@@ -118,26 +119,21 @@ func (s *Store) OpenGapAlerts(ctx context.Context) ([]OpenGapAlert, error) {
 // SaveGapSnapshot records the rows computed at one instant and forgets snapshots older than keepAfter, in
 // one transaction. Saving the same instant twice changes nothing.
 func (s *Store) SaveGapSnapshot(ctx context.Context, at time.Time, rows []GapRow, keepAfter time.Time) error {
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO gap_snapshots (computed_at, area, category, price_bracket, searches, swipes, intents, supply, demand, gap_index, trend)
+	return s.WithTx(ctx, ReadCommitted, func(ctx context.Context, tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO gap_snapshots (computed_at, area, category, price_bracket, searches, swipes, intents, supply, demand, gap_index, trend)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, r := range rows {
-		if _, err := stmt.ExecContext(ctx, at, r.Area, r.Category, r.Bracket, r.Searches, r.Swipes, r.Intents, r.Supply, r.Demand, r.GapIndex, r.Trend); err != nil {
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM gap_snapshots WHERE computed_at < $1`, keepAfter); err != nil {
+		defer stmt.Close()
+		for _, r := range rows {
+			if _, err := stmt.ExecContext(ctx, at, r.Area, r.Category, r.Bracket, r.Searches, r.Swipes, r.Intents, r.Supply, r.Demand, r.GapIndex, r.Trend); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM gap_snapshots WHERE computed_at < $1`, keepAfter)
 		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // GapSnapshot is a stored row with the time it was computed.

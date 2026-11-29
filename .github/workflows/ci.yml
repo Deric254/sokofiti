@@ -1,0 +1,388 @@
+name: ci
+# ONE pipeline. It branches inside, so the single required check is `gate`.
+#
+#   changes  which areas does this pull request touch? (plain git diff; main, tags, nightly and manual runs force everything on)
+#   guard    cheap checks that run every time: images pinned and resolvable, compose valid, workflow linted, migrations append-only
+#   backend  gofmt, vet, build, -race tests, the ACID suite, scale tests without -race        } parallel, each only when its
+#   mobile   Flutter analyze and tests                                                         } change flag says so
+#   modelrunner  Python tests and the Go<->ONNX live tests                                     }
+#   smoke    build and boot the stack, walk signup, run the invariant checker (nightly: registry pull + soak)
+#   restore  nightly: back up a real PostgreSQL cluster, destroy it, restore it, check the invariants
+#   gate     fails on any failure or cancellation, and on any skip the change flags do not justify
+#   release  on a version tag, after gate: build every service image once and record its digest (no deploy yet)
+#
+# Rules for every job: timeout-minutes, permissions: contents: read, a pinned runner, third-party actions pinned by
+# full commit SHA (Dependabot keeps them fresh). Retries (3) only on network steps, never on tests.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 3 * * *" # nightly, 06:15 Nairobi: upstream drift (images, runner, packages) shows up before you do
+permissions:
+  contents: read
+# a newer push to the same pull request supersedes the run in flight; main and tags keep every run
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: a failure inside a pipe fails the step
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      backend: ${{ steps.flags.outputs.backend }}
+      mobile: ${{ steps.flags.outputs.mobile }}
+      modelrunner: ${{ steps.flags.outputs.modelrunner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 0 }
+      - id: flags
+        run: bash scripts/ci_changes.sh "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}" HEAD
+      - name: What will run
+        run: |
+          { echo "### What this run covers"
+            echo "- backend: \`${{ steps.flags.outputs.backend }}\`, mobile: \`${{ steps.flags.outputs.mobile }}\`, modelrunner: \`${{ steps.flags.outputs.modelrunner }}\`"
+            echo "- why: ${{ steps.flags.outputs.reason }}"; } >> "$GITHUB_STEP_SUMMARY"
+
+  guard:
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 0 }
+      - id: selftest
+        name: The pipeline's own decision logic (change flags, gate)
+        run: bash scripts/ci_selftest.sh
+      - id: workflows
+        name: Exactly one workflow file
+        run: test "$(ls .github/workflows)" = "ci.yml"
+      - id: migrations
+        name: Applied migrations are only ever added to
+        run: bash scripts/check_migrations.sh "${{ github.event.pull_request.base.sha }}"
+      - id: images
+        name: Every image is version-pinned and still exists in its registry
+        run: bash scripts/check_images.sh
+      - id: compose
+        name: docker-compose.yml is valid with every profile enabled
+        run: |
+          touch .env # api and verifier read it; the real one comes from `make init`
+          INGEST_KEYS=x INTERNAL_API_TOKEN=x SOKO_SIGNING_KEY=x JWT_SECRET=x OTP_PEPPER=x POSTGRES_PASSWORD=x \
+            docker compose --profile analytics --profile models --profile later config -q
+      - id: actionlint
+        name: This workflow passes actionlint (pinned, checksum-verified)
+        run: |
+          v=1.7.7
+          bash scripts/ci_retry.sh curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${v}/actionlint_${v}_linux_amd64.tar.gz"
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/actionlint.tgz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          /tmp/actionlint -color .github/workflows/ci.yml
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh guard
+
+  backend:
+    needs: [changes, guard]
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:soko@localhost:5432/sokofiti_test?sslmode=disable
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # go.sum lives in backend/, not the repo root, where setup-go looks by default
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
+      # cheap checks first: a formatting or vet failure never waits on the PostgreSQL build
+      - id: gofmt
+        run: test -z "$(cd backend && gofmt -l .)"
+      - id: vet
+        run: cd backend && bash ../scripts/ci_retry.sh go mod download && go vet ./...
+      - id: build
+        name: Every command builds
+        run: cd backend && go build ./...
+      # PostgreSQL 16 with PostGIS (0006), pgvector (0007) and pg_trgm: the same image dev and production use.
+      - name: "Pull the base image (network: retried)"
+        run: bash scripts/ci_retry.sh docker pull postgres:16-bookworm
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: infra/postgres
+          load: true
+          tags: sokofiti-postgres:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+      # throwaway test database: fsync off makes the 20,000-listing seeding much faster, --shm-size avoids Postgres
+      # running out of shared memory on the large queries. (Production durability settings are tested by `restore`.)
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name pg -p 5432:5432 --shm-size=256m \
+            -e POSTGRES_PASSWORD=soko -e POSTGRES_DB=sokofiti_test \
+            sokofiti-postgres:ci postgres -c config_file=/etc/postgresql/postgresql.conf \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c archive_mode=off
+          # TCP on localhost only answers once the real server is up, not the temporary init server
+          until docker exec pg pg_isready -h 127.0.0.1 -U postgres -d sokofiti_test; do sleep 1; done
+      # -p 1: store, api, auth, llm and capture tests share one database and one Redis. The ACID suite has its own
+      # step below (it uses a private schema per test). The 20,000-listing tests are skipped under -race, whose
+      # overhead makes their timings meaningless; they run without it in the scale step.
+      - id: unit
+        name: Tests with the race detector
+        run: |
+          cd backend
+          mapfile -t pkgs < <(go list ./... | grep -v '/internal/acid$')
+          go test -p 1 -race -count=1 -timeout 25m -skip 'DeckAtScale|SearchAtScale' "${pkgs[@]}" 2>&1 | tee ../backend-tests.log
+      - id: acid
+        name: ACID suite (isolation, idempotency, outbox, crash recovery, replay, migrations)
+        run: make acid 2>&1 | tee backend-acid.log
+      - id: scale
+        name: Scale tests without the race detector
+        run: cd backend && go test -count=1 -run 'DeckAtScale|SearchAtScale' ./internal/api 2>&1 | tee ../backend-scale.log
+      - name: Collect database log
+        if: failure()
+        run: docker logs pg > backend-postgres.log 2>&1 || true
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-logs
+          path: backend-*.log
+          if-no-files-found: ignore
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh backend
+
+  mobile:
+    needs: [changes, guard]
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile/packages/sokofiti_capture
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: mobile
+        name: No gallery access
+        run: bash ./tool/check_no_gallery.sh
+      # pinned: an unpinned channel lets a new Flutter release fail CI on its own (it did, over a deprecation); bump deliberately
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with: { channel: stable, flutter-version: 3.32.x, cache: true }
+      - run: bash ../../../scripts/ci_retry.sh flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - name: Summary
+        if: failure()
+        working-directory: .
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh mobile
+
+  modelrunner:
+    needs: [changes, guard]
+    if: needs.changes.outputs.modelrunner == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/modelrunner/requirements-dev.txt
+      - run: bash scripts/ci_retry.sh pip install -r tools/modelrunner/requirements-dev.txt
+      - id: models
+        run: make test-models
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh modelrunner
+
+  smoke:
+    needs: [changes, guard, backend]
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      NIGHTLY: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
+      - run: make init
+      # push/PR: the core path (api and everything it depends on). Nightly and manual runs add the scheduler,
+      # analytics (ClickHouse) and the model runner. The verifier is left out because it needs LLM keys.
+      - id: registry
+        name: "Pull every image the stack uses (network: retried; nightly also covers every profile)"
+        run: |
+          if [ "$NIGHTLY" = 1 ]; then
+            bash scripts/ci_retry.sh docker compose --profile analytics --profile models --profile later pull --ignore-buildable
+          else
+            bash scripts/ci_retry.sh docker compose pull --ignore-buildable
+          fi
+      - name: "Build the services (network: retried)"
+        run: |
+          if [ "$NIGHTLY" = 1 ]; then
+            echo "EXTENDED=1" >> "$GITHUB_ENV"
+            bash scripts/ci_retry.sh docker compose --profile analytics --profile models build api scheduler analytics modelrunner
+          else
+            bash scripts/ci_retry.sh docker compose build api
+          fi
+      - id: stack
+        name: Start the stack
+        run: |
+          if [ "$NIGHTLY" = 1 ]; then
+            docker compose --profile analytics --profile models up -d --wait api scheduler analytics modelrunner
+          else
+            docker compose up -d --wait api
+          fi
+      - id: smoke
+        run: bash scripts/smoke.sh
+      - id: soak
+        name: Long soak (nightly and manual runs only)
+        if: env.NIGHTLY == '1'
+        run: SOAK_MINUTES=10 bash scripts/soak.sh
+      - name: Collect logs
+        if: failure()
+        run: |
+          mkdir -p smoke-logs
+          docker compose --profile analytics --profile models --profile later ps -a > smoke-logs/compose-ps.txt 2>&1 || true
+          for c in $(docker compose --profile analytics --profile models --profile later ps -a -q); do
+            docker inspect -f '{{.Name}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}' "$c" >> smoke-logs/compose-ps.txt
+          done
+          docker compose --profile analytics --profile models --profile later logs --no-color > smoke-logs/all-containers.log 2>&1 || true
+          cp /tmp/soak-*.log smoke-logs/ 2>/dev/null || true
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: smoke-logs
+          path: smoke-logs
+          if-no-files-found: ignore
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh smoke
+      - name: Tear down
+        if: always()
+        run: docker compose --profile analytics --profile models --profile later down -v
+
+  restore:
+    needs: [changes, guard, backend]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: { go-version-file: backend/go.mod, cache-dependency-path: backend/go.sum }
+      - name: "PostgreSQL 16 server binaries with PostGIS and pgvector (network: retried)"
+        run: |
+          bash scripts/ci_retry.sh sudo apt-get update -qq
+          bash scripts/ci_retry.sh sudo apt-get install -y -qq postgresql-16 postgresql-16-postgis-3 postgresql-16-pgvector
+      - id: restore
+        name: Back up a real cluster, destroy it, restore it, check the invariants
+        env:
+          ACID_PG_BIN: /usr/lib/postgresql/16/bin
+        run: |
+          cd backend
+          bash ../scripts/ci_retry.sh go mod download
+          go test -race -count=1 -v -run TestBackupDestroyRestore ./internal/acid 2>&1 | tee ../restore.log
+          { echo "### Backup and restore (measured on this runner)"; grep -E 'MEASURED' ../restore.log || true; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: restore-logs
+          path: restore.log
+          if-no-files-found: ignore
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh restore
+
+  gate:
+    # The ONLY required status check in branch protection. Fails on any failure or cancellation, and on any skip
+    # that the change flags do not justify (a job that was meant to run but did not).
+    if: always()
+    needs: [changes, guard, backend, mobile, modelrunner, smoke, restore]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Decide
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          F_BACKEND: ${{ needs.changes.outputs.backend }}
+          F_MOBILE: ${{ needs.changes.outputs.mobile }}
+          F_MODELRUNNER: ${{ needs.changes.outputs.modelrunner }}
+        run: bash scripts/ci_gate.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    # Version tags only, after the gate. Builds each service image ONCE and records its digest. There is no
+    # deploy step: it is added when the infrastructure it deploys to exists.
+    needs: gate
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - id: release
+        name: Build every service image once and record its digest
+        run: |
+          mkdir -p release
+          tag="${GITHUB_REF_NAME}"
+          for svc in api ingest materializer scheduler verifier analytics; do
+            bash scripts/ci_retry.sh docker buildx build --build-arg "SERVICE=$svc" --metadata-file "release/$svc.meta.json" \
+              --load -t "sokofiti-$svc:$tag" backend
+            digest=$(jq -r '."containerimage.digest" // ."containerimage.config.digest" // empty' "release/$svc.meta.json")
+            [ -n "$digest" ] || { echo "no digest recorded for $svc" >&2; exit 1; }
+            echo "$svc $tag $digest" >> release/digests.txt
+          done
+          bash scripts/ci_retry.sh docker buildx build --metadata-file release/modelrunner.meta.json --load -t "sokofiti-modelrunner:$tag" tools/modelrunner
+          echo "modelrunner $tag $(jq -r '."containerimage.digest" // ."containerimage.config.digest" // empty' release/modelrunner.meta.json)" >> release/digests.txt
+          { echo "### Release $tag: image digests"; echo '```'; cat release/digests.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload digests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-digests
+          path: release
+      - name: Summary
+        if: failure()
+        env: { STEPS: "${{ toJSON(steps) }}" }
+        run: bash scripts/ci_summary.sh release

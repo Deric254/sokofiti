@@ -235,7 +235,7 @@ func (s *Server) uploadCapture(w http.ResponseWriter, r *http.Request, p princip
 		unavailable(w, "could not record the photo; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "pending", "capture_id": captureID})
 		return
 	}

@@ -67,7 +67,7 @@ func (s *Server) patchUser(w http.ResponseWriter, r *http.Request, p principal) 
 		unavailable(w, "could not save right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}
@@ -118,7 +118,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, p principal)
 	if err := s.Sessions.RevokeAll(r.Context(), p.UserID); err != nil {
 		s.Log.Error("revoke all", "err", err)
 	}
-	s.Store.WaitApplied(r.Context(), id, applyTimeout) // best effort: tokens are already dead
+	s.Store.Applied(r.Context(), id) // best effort: tokens are already dead
 	w.WriteHeader(http.StatusNoContent)
 }
 

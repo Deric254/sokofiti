@@ -229,7 +229,11 @@ func sellerCreated(e event.Event) ([]Stmt, error) {
 	}
 	return []Stmt{{`INSERT INTO sellers (id, user_id, shop_name, lat, lng, radius_m, location, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, ST_SetSRID(ST_MakePoint($5, $4), 4326)::GEOGRAPHY, $7, $7) ON CONFLICT (id) DO NOTHING`,
-		[]any{e.Subject.ID, p.UserID, strings.TrimSpace(p.ShopName), p.Lat, p.Lng, p.RadiusM, e.Timestamp}}}, nil
+		[]any{e.Subject.ID, p.UserID, strings.TrimSpace(p.ShopName), p.Lat, p.Lng, p.RadiusM, e.Timestamp},
+	},
+		// A top-up lives on the payment's partition and can be consumed before this shop exists: the ledger already
+		// holds the credit. Catch the balances up to the ledger, so creation order can never lose money.
+		{recomputeBalances, []any{e.Subject.ID, e.Timestamp}}}, nil
 }
 
 var (
@@ -719,7 +723,11 @@ func swiped(e event.Event) ([]Stmt, error) {
 	if !validUUID(e.Actor.ID) || !validUUID(e.Subject.ID) {
 		return nil, fmt.Errorf("%s: actor and subject must be uuids", e.Type)
 	}
-	stmts := []Stmt{}
+	// Lock the listing row FIRST. The right-swipe counter below asks "has this buyer already swiped right?";
+	// under READ COMMITTED that question is answered from the statement's snapshot, so two concurrent taps by
+	// one buyer would both see "no" and both count. With the row lock held first, the second tap's statement
+	// starts after the first committed and sees its swipe row.
+	stmts := []Stmt{{`SELECT 1 FROM listings WHERE id = $1 FOR UPDATE`, []any{e.Subject.ID}}}
 	if action == "right" {
 		stmts = append(stmts, Stmt{`UPDATE listings SET right_swipes = right_swipes + 1
 			WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM swipes WHERE buyer_id = $2 AND listing_id = $1 AND action = 'right')`,

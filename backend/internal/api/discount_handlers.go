@@ -140,7 +140,7 @@ func (s *Server) unlockDiscount(w http.ResponseWriter, r *http.Request, p princi
 		unavailable(w, "could not unlock right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}

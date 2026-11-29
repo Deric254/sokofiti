@@ -1,4 +1,4 @@
-// Command materializer consumes the event log and maintains derived state in CockroachDB.
+// Command materializer consumes the event log and maintains derived state in PostgreSQL.
 package main
 
 import (

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dericbi/sokofiti/backend/internal/auth"
+	"github.com/dericbi/sokofiti/backend/internal/emit"
 	"github.com/dericbi/sokofiti/backend/internal/event"
 	"github.com/dericbi/sokofiti/backend/internal/materialize"
 	"github.com/dericbi/sokofiti/backend/internal/phone"
@@ -112,6 +113,10 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	var last string
 	for _, st := range steps {
 		if last, err = s.Emitter.Emit(r.Context(), st.typ, actor, subject, st.payload); err != nil {
+			if errors.Is(err, emit.ErrRejected) { // lost a race for this number: the reducer refused the second account
+				conflict(w, "an account with this number already exists; log in instead")
+				return
+			}
 			s.Log.Error("emit", "type", st.typ, "err", err)
 			unavailable(w, "could not create your account right now; try again shortly")
 			return
@@ -119,7 +124,7 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	}
 	// Events for one subject are applied in order, so seeing the last one means the account exists.
 	// Without confirmation we issue no tokens: the signup may have lost a race and been parked.
-	if !s.Store.WaitApplied(r.Context(), last, applyTimeout) {
+	if !s.Store.Applied(r.Context(), last) {
 		unavailable(w, "your account is still being created; try logging in in a moment")
 		return
 	}

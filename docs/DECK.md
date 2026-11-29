@@ -47,7 +47,7 @@ How it got here: the radius test is exact (`ST_DWithin` on a GIST index), but or
 
 ## Database
 
-Needs **PostGIS on PostgreSQL** (`CREATE EXTENSION postgis`; use the `postgis/postgis` image). CockroachDB has spatial types and GIST indexes built in and the migration uses only syntax both accept, but it has **not been run on CockroachDB** (same caveat as before). Ordering is only approximate across the antimeridian (radius and reported distances are exact), irrelevant for Kenya.
+Needs **PostGIS on PostgreSQL** (`CREATE EXTENSION postgis`). Use the image in `infra/postgres`, which also carries pgvector and pg_trgm; PostgreSQL is the only supported database. Ordering is only approximate across the antimeridian (radius and reported distances are exact), irrelevant for Kenya.
 
 ## Known gaps
 

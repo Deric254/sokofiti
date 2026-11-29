@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/dericbi/sokofiti/backend/internal/emit"
 	"github.com/dericbi/sokofiti/backend/internal/enrich"
 	"github.com/dericbi/sokofiti/backend/internal/event"
 	"github.com/dericbi/sokofiti/backend/internal/imaging"
@@ -278,6 +279,12 @@ func (s *Server) createListing(w http.ResponseWriter, r *http.Request, p princip
 		"subcategory": sub, "condition": cond, "base_price_cents": *in.BasePriceCents,
 		"markup_percent": s.Listings.MarkupFor(cat), "lat": c.Lat, "lng": c.Lng, "proof_chain": proofChain,
 	}, event.WithGeo(event.Geo{Lat: c.Lat, Lng: c.Lng}))
+	if errors.Is(err, emit.ErrRejected) { // two requests raced for one photo: the database let exactly one listing claim it
+		if used, uerr := s.Store.ListingExistsForCapture(r.Context(), c.ID); uerr == nil && used {
+			writeErr(w, http.StatusConflict, "capture_used", "this photo already backs a listing")
+			return
+		}
+	}
 	if err != nil {
 		s.Log.Error("emit", "err", err)
 		unavailable(w, "could not save right now; try again shortly")
@@ -294,7 +301,7 @@ func (s *Server) createListing(w http.ResponseWriter, r *http.Request, p princip
 		unavailable(w, "your listing was saved as a draft but could not be completed; open it and try again")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), last, applyTimeout) {
+	if !s.Store.Applied(r.Context(), last) {
 		// Two requests raced for one photo: the database lets exactly one listing claim it and the
 		// other event is parked, so it never applies. Tell the loser plainly.
 		if used, err := s.Store.ListingExistsForCapture(r.Context(), c.ID); err == nil && used {
@@ -340,7 +347,7 @@ func (s *Server) publish(ctx context.Context, actor event.Actor, subject event.S
 
 // finish waits for an event to apply and returns the refreshed seller view.
 func (s *Server) finish(w http.ResponseWriter, r *http.Request, id, eventID string, status int) {
-	if !s.Store.WaitApplied(r.Context(), eventID, applyTimeout) {
+	if !s.Store.Applied(r.Context(), eventID) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}
@@ -480,7 +487,7 @@ func (s *Server) deleteListing(w http.ResponseWriter, r *http.Request, p princip
 		unavailable(w, "could not delete right now; try again shortly")
 		return
 	}
-	s.Store.WaitApplied(r.Context(), id, applyTimeout)
+	s.Store.Applied(r.Context(), id)
 	w.WriteHeader(http.StatusNoContent)
 }
 

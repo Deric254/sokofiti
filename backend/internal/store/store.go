@@ -1,4 +1,4 @@
-// Package store persists derived state in CockroachDB/PostgreSQL.
+// Package store persists derived state in PostgreSQL (the only supported database).
 package store
 
 import (
@@ -63,36 +63,53 @@ func (s *Store) Migrate(ctx context.Context, files fs.FS) error {
 // Apply folds one event into state exactly once. The dedupe row and the state change commit
 // atomically, so redelivery after a crash is harmless. It reports whether the event was new.
 func (s *Store) Apply(ctx context.Context, e event.Event) (bool, error) {
+	return s.apply(ctx, e, nil)
+}
+
+// apply is Apply; with raw != nil it also writes the outbox row in the same transaction.
+func (s *Store) apply(ctx context.Context, e event.Event, raw []byte) (bool, error) {
 	stmts, err := materialize.Reduce(e)
 	if err != nil {
 		return false, err
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
+	isNew := false
+	opts := isolationFor(e.Type)
+	if opts.Isolation == sql.LevelSerializable {
+		opts.LockKey = s.moneyLockKey(ctx, e)
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after commit
-
-	res, err := tx.ExecContext(ctx,
-		`INSERT INTO events_applied (event_id, event_type) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING`,
-		e.ID, e.Type)
-	if err != nil {
-		return false, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return false, nil
-	}
-	for _, st := range stmts {
-		if _, err := tx.ExecContext(ctx, st.SQL, st.Args...); err != nil {
-			err = fmt.Errorf("apply %s: %w", e.Type, err)
-			if isIntegrityViolation(err) {
-				// e.g. two signups racing for one phone: retrying can never succeed, so park it.
-				return false, &materialize.PayloadError{Err: err}
-			}
-			return false, err
+	err = s.WithTx(ctx, opts, func(ctx context.Context, tx *sql.Tx) error {
+		isNew = false
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO events_applied (event_id, event_type) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING`,
+			e.ID, e.Type)
+		if err != nil {
+			return err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		if raw != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO outbox (id, subject_id, payload) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`, e.ID, e.Subject.ID, raw); err != nil {
+				return err
+			}
+		}
+		for _, st := range stmts {
+			if _, err := tx.ExecContext(ctx, st.SQL, st.Args...); err != nil {
+				err = fmt.Errorf("apply %s: %w", e.Type, err)
+				if isIntegrityViolation(err) {
+					// e.g. two signups racing for one phone: retrying can never succeed, so park it.
+					return &materialize.PayloadError{Err: err}
+				}
+				return err
+			}
+		}
+		isNew = true
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return true, tx.Commit()
+	return isNew, nil
 }
 
 // isIntegrityViolation reports PostgreSQL class 23 errors (unique, check, not-null, foreign key).

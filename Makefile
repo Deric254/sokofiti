@@ -1,4 +1,4 @@
-.PHONY: init up up-all down test vet check demo signup test-models tunnel
+.PHONY: init up up-all down test vet check acid invariants demo signup test-models tunnel
 
 init: ## Generate dev signing keys and secrets into .env (once)
 	@test ! -f .env || { echo ".env exists; delete it to regenerate"; exit 1; }
@@ -6,6 +6,7 @@ init: ## Generate dev signing keys and secrets into .env (once)
 	@echo "INTERNAL_API_TOKEN=$$(openssl rand -hex 24)" >> .env
 	@echo "JWT_SECRET=$$(openssl rand -hex 32)" >> .env
 	@echo "OTP_PEPPER=$$(openssl rand -hex 32)" >> .env
+	@echo "POSTGRES_PASSWORD=$$(openssl rand -hex 24)" >> .env
 	@echo "Wrote .env"
 
 up: ## Start the core stack (everything the app needs to run)
@@ -23,6 +24,12 @@ vet:
 check: vet ## Fast pre-push gate: format, vet, image pins and unit tests (no database needed)
 	bash scripts/check_images.sh --static
 	cd backend && go test -count=1 -timeout 10m ./...
+
+acid: ## The ACID suite on real PostgreSQL with -race: isolation, idempotency, crash recovery, replay, migrations. Needs TEST_DATABASE_URL (and ACID_PG_BIN=/usr/lib/postgresql/16/bin for the backup/restore test)
+	cd backend && go test -race -count=1 -timeout 15m ./internal/acid ./internal/store ./migrations
+
+invariants: ## Check the live database's invariants (needs the stack up; exits 1 on any violation)
+	@set -a; . ./.env; set +a; cd backend && DATABASE_URL="postgres://postgres:$$POSTGRES_PASSWORD@localhost:5432/sokofiti?sslmode=disable" go run ./cmd/sokotool invariants
 
 test: vet ## Unit tests; set TEST_DATABASE_URL and TEST_REDIS_URL to include integration tests
 	cd backend && go test -p 1 -race -count=1 -timeout 25m ./...  # -p 1: integration tests share one database

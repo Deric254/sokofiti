@@ -76,8 +76,7 @@ func main() {
 		log.Warn("EMBED_PROVIDERS unset: listings are not embedded; search uses text matching only")
 	}
 
-	emitter := &emit.Emitter{URL: env["INGEST_URL"], Key: ed25519.PrivateKey(key), KeyID: config.Default("SIGNING_KEY_ID", "dev"),
-		Client: &http.Client{Timeout: 4 * time.Second}, Now: time.Now}
+	emitter := emit.Start(ctx, st, env["INGEST_URL"], ed25519.PrivateKey(key), config.Default("SIGNING_KEY_ID", "dev"), log)
 	claim := func(ctx context.Context, k string, ttl time.Duration) (bool, error) {
 		return rdb.SetNX(ctx, "claim:"+k, 1, ttl).Result()
 	}

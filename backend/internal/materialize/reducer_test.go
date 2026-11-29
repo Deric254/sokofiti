@@ -140,12 +140,12 @@ func TestSwipeReducerCountsRightSwipesOnlyOnce(t *testing.T) {
 		return e
 	}
 	right, err := Reduce(mk("swipe.right"))
-	if err != nil || len(right) != 3 || !strings.Contains(right[0].SQL, "NOT EXISTS") || !strings.Contains(right[0].SQL, "right_swipes + 1") {
+	if err != nil || len(right) != 4 || !strings.Contains(right[0].SQL, "FOR UPDATE") || !strings.Contains(right[1].SQL, "NOT EXISTS") || !strings.Contains(right[1].SQL, "right_swipes + 1") {
 		t.Fatalf("right swipe: %v %d", err, len(right))
 	}
 	for _, typ := range []string{"swipe.left", "swipe.up", "swipe.down"} {
 		st, err := Reduce(mk(typ))
-		if err != nil || len(st) != 2 {
+		if err != nil || len(st) != 3 || !strings.Contains(st[0].SQL, "FOR UPDATE") {
 			t.Fatalf("%s: %v %d (only a right swipe touches the counter)", typ, err, len(st))
 		}
 		for _, s := range st {

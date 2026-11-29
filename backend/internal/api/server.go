@@ -21,6 +21,7 @@ import (
 	"github.com/dericbi/sokofiti/backend/internal/emit"
 	"github.com/dericbi/sokofiti/backend/internal/enrich"
 	"github.com/dericbi/sokofiti/backend/internal/event"
+	"github.com/dericbi/sokofiti/backend/internal/idem"
 	"github.com/dericbi/sokofiti/backend/internal/listing"
 	"github.com/dericbi/sokofiti/backend/internal/store"
 )
@@ -29,7 +30,6 @@ const (
 	termsVersion = "2026-10"
 	// privacyVersion identifies the privacy-policy text the buyer agreed to when unlocking a discount.
 	privacyVersion = "2026-10"
-	applyTimeout   = 3 * time.Second // how long a write waits to see its own effect
 	requestBudget  = 10 * time.Second
 )
 
@@ -134,7 +134,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/listings/{id}/similar", s.authed(s.similarListings))
 	mux.HandleFunc("GET /v1/listings/{id}/also-viewed", s.authed(s.alsoViewed))
 
-	return s.recoverer(s.base(mux))
+	// Idempotency-Key makes any write safe to retry: first request runs, replays return its stored response.
+	// Scope is the bearer token (or the client IP before login), so one caller's key never replays another's.
+	scoped := idem.Wrap(mux, s.Store, func(r *http.Request) string {
+		if a := r.Header.Get("Authorization"); a != "" {
+			return "auth:" + a
+		}
+		return "ip:" + s.clientIP(r)
+	})
+	return s.recoverer(s.base(scoped))
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {

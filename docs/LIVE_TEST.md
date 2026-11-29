@@ -3,7 +3,7 @@
 Runs the real stack on your machine and gives your phone a public **https** address through a free
 Cloudflare quick tunnel (no account needed). Nothing here changes how the services run.
 
-**For testing only.** The stack uses dev settings (insecure CockroachDB, OTP codes printed in the logs, dev
+**For testing only.** The stack uses dev settings (a dev database password, OTP codes printed in the logs, dev
 attestation). Do not give the tunnel URL to real users, and stop the tunnel when you finish.
 
 ## Needs

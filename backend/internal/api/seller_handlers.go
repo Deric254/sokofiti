@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dericbi/sokofiti/backend/internal/emit"
 	"github.com/dericbi/sokofiti/backend/internal/event"
 	"github.com/dericbi/sokofiti/backend/internal/materialize"
 )
@@ -55,12 +56,16 @@ func (s *Server) registerSeller(w http.ResponseWriter, r *http.Request, p princi
 	sellerID := event.NewUUID()
 	id, err := s.Emitter.Emit(r.Context(), "seller.created", s.actor(p, "seller"), event.Subject{ID: sellerID, Type: "seller"},
 		map[string]any{"user_id": p.UserID, "shop_name": name, "lat": in.Lat, "lng": in.Lng, "radius_m": in.RadiusM})
+	if errors.Is(err, emit.ErrRejected) { // two requests raced: the database let exactly one shop claim this user
+		conflict(w, "you already have a shop")
+		return
+	}
 	if err != nil {
 		s.Log.Error("emit", "err", err)
 		unavailable(w, "could not register right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		unavailable(w, "your shop is still being created; check again in a moment")
 		return
 	}
@@ -159,7 +164,7 @@ func (s *Server) patchSeller(w http.ResponseWriter, r *http.Request, p principal
 		unavailable(w, "could not save right now; try again shortly")
 		return
 	}
-	if !s.Store.WaitApplied(r.Context(), id, applyTimeout) {
+	if !s.Store.Applied(r.Context(), id) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "pending"})
 		return
 	}

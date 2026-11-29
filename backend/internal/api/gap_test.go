@@ -1,9 +1,12 @@
 package api_test
 
 import (
+	"errors"
+
 	"context"
 	"encoding/json"
 	"fmt"
+	emitpkg "github.com/dericbi/sokofiti/backend/internal/emit"
 	"io"
 	"log/slog"
 	"net/http"
@@ -295,17 +298,23 @@ func TestAlertsOpenRefreshResolveAndReopenAsNewOnes(t *testing.T) {
 func TestTheDatabaseNeverHoldsTwoOpenAlertsForOneCell(t *testing.T) {
 	h := newHarness(t)
 	m := h.market()
-	emit := func(id string) {
+	emit := func(id string) error {
 		t.Helper()
 		eid, err := h.srv.Emitter.Emit(context.Background(), "gap.alert_triggered", event.Actor{ID: "00000000-0000-4000-8000-000000000001", Role: "system"}, event.Subject{ID: id, Type: "gap_alert"},
 			map[string]any{"alert_id": id, "area": m.area, "category": "Electronics", "price_bracket": "any", "demand": 60, "supply": 1, "gap_index": 0.98, "trend": "stable", "recommendation": "x"})
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		h.st.WaitApplied(context.Background(), eid, 3*time.Second)
+		return nil
 	}
-	emit(event.NewUUID())
-	emit(event.NewUUID()) // a second alert for the same cell cannot be applied
+	if err := emit(event.NewUUID()); err != nil {
+		t.Fatal(err)
+	}
+	// a second alert for the same cell is refused by the database, and now the caller is told at once
+	if err := emit(event.NewUUID()); !errors.Is(err, emitpkg.ErrRejected) {
+		t.Fatalf("a second open alert for one cell must be rejected, got %v", err)
+	}
 	h.awaitCount(`SELECT count(*) FROM gap_alerts WHERE area = $1 AND status = 'open'`, []any{m.area}, 1)
 }
 

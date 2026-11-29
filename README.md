@@ -5,9 +5,9 @@ A DericBi product — a camera-verified local marketplace that turns every actio
 **Phase 1 · Weeks 1–11 of 16 (this repo):** the event log, its front door, the materializer that derives state from it, the public API for phone-OTP authentication, users, consent and sellers, the live-camera capture gate (nonce, EXIF/GPS/hash verification, device attestation, image storage) with its Flutter client module, the verification pipeline (screen-recapture forensics, object consistency, and LLM enrichment through a multi-provider failover chain, free providers first, paid as fallback), listings (create from a verified photo, edit, publish, sell, renew, expire, delete; seller/buyer price views; stripped public images), and the buyer deck (PostGIS radius query, the 4-organic + 6-global allocation algorithm with seller/boost caps and new-listing injection, swipes, impression counting and a full audit trail), and search (natural-language finder: LLM query parsing, BGE embeddings with pgvector, text fallback, similar items, "also viewed"), and the member-discount gate with consent enforced in the database (email, age bracket and needs captured only with consent, erased on withdrawal), and the seller wallet with M-Pesa STK Push top-ups, the KES 100 shop activation, an append-only ledger and lead-fee holds, and till payments (M-Pesa C2B) matched to listings with inventory and an eTIMS invoice outbox, and the supply-demand gap engine with its alerts, the deficit tracker and a ClickHouse analytics writer. Everything else in the v6.0 spec builds on this.
 
 ```
- mobile/web ─▶ api (Go) ──signs & POSTs──┐        reads derived state ◀── CockroachDB
+ mobile/web ─▶ api (Go) ──signs & POSTs──┐        reads derived state ◀── PostgreSQL
                auth · users · sellers     ▼        sessions/OTP/limits ◀─ Redis
- signed event ─▶ ingest (Go) ─▶ Redpanda "events" ─▶ materializer (Go) ─▶ CockroachDB
+ signed event ─▶ ingest (Go) ─▶ Redpanda "events" ─▶ materializer (Go) ─▶ PostgreSQL
    ed25519        validate +        keyed by           idempotent, replay-safe     users · sellers · listings
                   verify · 202      subject.id         bad payloads → events.dlq   + internal read API
 ```
@@ -42,12 +42,12 @@ curl localhost:8081/v1/state/users/$ID -H "Authorization: Bearer $INTERNAL_API_T
 | analytics (health) | `8085` | Week 11, optional (`make up-all`): copies events into ClickHouse, without personal data |
 | ingest | `localhost:8080` | `POST /v1/events`, `/healthz`, `/readyz` |
 | materializer | `localhost:8081` | `GET /v1/state/{users,sellers,listings}/{id}` (bearer token), health |
-| CockroachDB UI | `localhost:8088` | inspect derived state |
+| PostgreSQL | `localhost:5432` | inspect derived state (`psql postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/sokofiti`) |
 | Redpanda | `localhost:19092` | Kafka API for host tools |
 | Redis | 6379 | sessions, OTP, limits |
 | ClickHouse (profile `analytics`) · Meilisearch (profile `later`) | 8123 · 7700 | optional; ClickHouse is written by `analytics`, nothing uses Meilisearch yet |
 
-All ports bind to `127.0.0.1`. CockroachDB runs `--insecure`: **local development only**.
+All ports bind to `127.0.0.1`. The password in `.env` and the single-node Redpanda are **local development only**; the PostgreSQL durability settings are the production ones (docs/ACID.md).
 
 ## Test
 
@@ -57,7 +57,7 @@ TEST_DATABASE_URL='postgres://user:pw@localhost:5432/db?sslmode=disable' \
 TEST_REDIS_URL='redis://localhost:6379/0' make test      # + integration tests
 ```
 
-Plain PostgreSQL needs three extensions in the test database: `CREATE EXTENSION postgis; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` (on Ubuntu: `postgresql-16-postgis-3`, `postgresql-16-pgvector`). CockroachDB has all of them built in. CI installs them in the `backend` job.
+Plain PostgreSQL needs three extensions in the test database: `CREATE EXTENSION postgis; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;` (on Ubuntu: `postgresql-16-postgis-3`, `postgresql-16-pgvector`). The image in `infra/postgres` has all of them; CI builds it for the `backend` job.
 
 Integration tests run the real pipeline in-process (API → signed event → ingest → log → materializer → SQL) against live PostgreSQL and Redis. **The store tests `DROP` the state tables — use a throwaway database and Redis.** Packages run one at a time (`-p 1`) because they share that database.
 
@@ -145,13 +145,12 @@ infra/     Pulumi (Week 16)              docs/  API docs and runbooks
 **Verified in development (Go backend):** all tests pass under `-race` (26 packages), against PostgreSQL 16 and Redis 7, 84.4% statement coverage (86-100% on the rule-heavy packages: `listing`, `enrich`, `deck`, `vision`, `imaging`, `llm`, `verify`, `capture`, `attest`, `auth`, `store`; the Kafka adapter in `bus` and the timer loops are not covered). **Mutation testing:** across Weeks 3-6 about 110 deliberate breakages of security, pricing, lifecycle, geo and allocation rules were each run against the suite. Every one is now caught; about a dozen initially survived, and each survivor exposed either a missing test (served-set expiry, out-of-order swipes, the new-listing boundary, page limits) or redundant code, which was fixed. Method notes that matter: the runs refuse to start without a passing baseline, ignore failures caused by infrastructure (the sandbox's database dies periodically), run one at a time under a lock, and verify the source tree is byte-identical afterwards. Other highlights: the S3 signer reproduces AWS's published SigV4 vector; attestation vectors were computed independently in Python; the Go client, the Python model runner and **real ONNX Runtime agree to 5 decimal places** (`make test-models`); the full path API -> signed event -> log -> materializer + verifier -> database -> API runs in-process, including provider outages, an hour of retries, redelivery, a corrupt-image capture, racing requests, and a 20,000-listing deck. Measuring at that scale found real defects that functional tests had not (a nil-slice bug that made a query silently return nothing, and an exact-distance sort that cost 720 ms). The `api` and `verifier` binaries refuse unsafe configuration.
 
 **Not yet exercised: please run these and report anything that fails:**
-- **CockroachDB.** Week 6 added spatial columns and GIST indexes; the SQL is written to be portable but was only ever run on PostgreSQL + PostGIS.
 - **Real LLM providers.** Every adapter is tested against fake servers that check the exact wire format each API documents, never against the live services. Provider default model names and free-tier terms are from memory and may be out of date (override them; see docs/LLM_PROVIDERS.md).
 - **ClickHouse** (Week 11: the writer is tested against a fake HTTP server only). **An eTIMS integrator** (Week 10, none chosen: the client is a generic OSCU-style adapter) and **Safaricom Daraja** (Weeks 9-10) and the **Hugging Face / Cloudflare embedding APIs** (Week 7): tested only against fakes of their documented shapes, never live. Run a sandbox top-up end to end first ([docs/MPESA_INTEGRATION.md](docs/MPESA_INTEGRATION.md)).
 - **Trained models.** Nothing here has seen a real photo of a screen or a real market stall. The moiré heuristic's thresholds come from synthetic data; measure its false-positive rate on real captures before trusting it.
 - **Flutter package and Kotlin snippet:** never compiled (no Flutter SDK here). Hand-reviewed; expect small fixes. A real phone is the decisive test.
 - **Play Integrity against Google, EXIF on real phones** (the ±10 s EXIF/claim tolerance may need tuning).
-- **`docker compose`** (images, health checks, `rpk`/`mc` flags written from documentation, never run), the Redpanda adapter on a live broker, SQL on CockroachDB itself, the Africa's Talking sender against the live API.
+- **`docker compose`** (images, health checks, `rpk`/`mc` flags written from documentation, never run), the Redpanda adapter on a live broker, the Africa's Talking sender against the live API.
 
 ## Known gaps (deliberate, tracked for later weeks)
 

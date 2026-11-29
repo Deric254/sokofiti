@@ -169,6 +169,10 @@ func newHarness(t *testing.T) *harness {
 	if _, err := st.DB.Exec(`DELETE FROM gap_alerts`); err != nil {
 		t.Fatal(err)
 	}
+	// Outbox rows left by an earlier test were signed with that test's key; start empty like the gap tables.
+	if _, err := st.DB.Exec(`DELETE FROM outbox`); err != nil {
+		t.Fatal(err)
+	}
 	opt, _ := redis.ParseURL(redisURL)
 	rdb := redis.NewClient(opt)
 	t.Cleanup(func() { rdb.Close() })
@@ -181,16 +185,23 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(ing.Close)
 	go func() { _ = mem.Run(ctx, materialize.Handler(st, log, time.Now)) }()
 
+	// Events now commit to the outbox with their state change; this relay is what publishes them to the log.
+	relay := (&emit.Relay{Store: st, URL: ing.URL, Client: ing.Client(), Poll: 20 * time.Millisecond}).Init()
+	go func() { _ = relay.Run(ctx) }()
+	newEmitter := func() *emit.Emitter {
+		return &emit.Emitter{Outbox: st, Key: priv, KeyID: "dev", Now: time.Now, OnCommit: relay.Wake}
+	}
+
 	box := &smsBox{codes: map[string]string{}}
 	tokens, _ := auth.NewTokens(secret, 15*time.Minute, time.Now)
 	otp, _ := auth.NewOTP(rdb, box, secret)
 	srv := &api.Server{
 		Store: st, Redis: rdb, Tokens: tokens, Sessions: auth.NewSessions(rdb), OTP: otp, Limiter: auth.NewLimiter(rdb),
-		Emitter: &emit.Emitter{URL: ing.URL, Key: priv, KeyID: "dev", Client: ing.Client(), Now: time.Now},
+		Emitter: newEmitter(),
 		Log:     log, TrustIPHeader: "X-Test-IP",
 	}
 	blobs, att := blob.NewMemory(), &switchVerifier{}
-	emitter := &emit.Emitter{URL: ing.URL, Key: priv, KeyID: "dev", Client: ing.Client(), Now: time.Now}
+	emitter := newEmitter()
 	script := &scriptedLLM{reply: tvReply}
 	runner := &visiontest.Runner{Moire: []float32{0.05}, Boxes: []visiontest.Box{{Class: "tv", Score: 0.9}}}
 	skew := &atomic.Int64{}
