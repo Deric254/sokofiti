@@ -187,9 +187,12 @@ jobs:
       - id: mobile
         name: No gallery access
         run: bash ./tool/check_no_gallery.sh
-      # pinned: an unpinned channel lets a new Flutter release fail CI on its own (it did, over a deprecation); bump deliberately
+      # Pinned to an EXACT release: an unpinned channel lets a new Flutter fail CI on its own (it did, over a deprecation).
+      # Bump deliberately. When a Dependabot pub PR fails with "requires SDK version >=X", this pin is too old for the
+      # new dependency: raise it to a Flutter whose Dart is >= X (pub names one in its error). 3.50.1 carries Dart >= 3.9,
+      # which camera >= 0.11.3 needs; 3.32.x (Dart 3.8.1) could not resolve it.
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
-        with: { channel: stable, flutter-version: 3.32.x, cache: true }
+        with: { channel: stable, flutter-version: 3.50.1, cache: true }
       - run: bash ../../../scripts/ci_retry.sh flutter pub get
       - run: flutter analyze
       - run: flutter test
