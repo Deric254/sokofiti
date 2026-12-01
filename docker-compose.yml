@@ -27,7 +27,7 @@ services:
       retries: 20
 
   redpanda:
-    image: redpandadata/redpanda:v24.3.7
+    image: redpandadata/redpanda:v24.3.18
     command: >
       redpanda start --mode dev-container --smp 1 --memory 512M --overprovisioned
       --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
@@ -41,7 +41,7 @@ services:
       retries: 20
 
   redpanda-init: # DEV ONLY: one broker means replication 1. Production runs 3 brokers with KAFKA_REPLICATION=3 KAFKA_MIN_ISR=2 (docs/ACID.md)
-    image: redpandadata/redpanda:v24.3.7
+    image: redpandadata/redpanda:v24.3.18
     depends_on: { redpanda: { condition: service_healthy } }
     environment: { KAFKA_REPLICATION: "${KAFKA_REPLICATION:-1}", KAFKA_MIN_ISR: "${KAFKA_MIN_ISR:-1}" }
     entrypoint: ["/bin/sh", "-c", "rpk topic create events events.dlq -p 6 -r $$KAFKA_REPLICATION -c min.insync.replicas=$$KAFKA_MIN_ISR -X brokers=redpanda:9092 || rpk topic describe events -X brokers=redpanda:9092 >/dev/null"]
@@ -49,7 +49,7 @@ services:
 
   clickhouse:
     profiles: [analytics]
-    image: clickhouse/clickhouse-server:24.8
+    image: clickhouse/clickhouse-server:24.12
     ports: ["127.0.0.1:8123:8123"]
     volumes: [clickhouse-data:/var/lib/clickhouse]
     ulimits: { nofile: { soft: 262144, hard: 262144 } }
@@ -61,7 +61,7 @@ services:
 
   meilisearch: # provisioned for a later week; nothing uses it yet
     profiles: [later]
-    image: getmeili/meilisearch:v1.11
+    image: getmeili/meilisearch:v1.58
     environment: { MEILI_ENV: development }
     ports: ["127.0.0.1:7700:7700"]
     volumes: [meili-data:/meili_data]
